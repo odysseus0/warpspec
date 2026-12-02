@@ -812,6 +812,15 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
                 s.name
             );
         }
+        // a module that did not load defines nothing, which its note explains
+        if skipped.contains(&s.module) {
+            bail!(
+                "CONSTANT {} = [{}]: INSTANCE {} did not load or expand",
+                s.name,
+                s.module,
+                s.module
+            );
+        }
         cfg::scope_value(&mut modules, s).map_err(|e| eyre!(e))?;
     }
     if cfg.view.is_some() {
