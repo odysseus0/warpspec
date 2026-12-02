@@ -2026,6 +2026,19 @@ mod tests {
                 "{case}: {err:?}"
             );
         }
+        // the Assert on member 2 raises the check an earlier Assert raised, which merges
+        // into it rather than adding one
+        let merged = "EXTENDS Naturals, TLC, FiniteSets\nVARIABLE s\nInit == s = 0\nNext == s' = s\nInv == /\\ IF s = 1 THEN Assert(FALSE, \"earlier\") ELSE TRUE\n       /\\ Cardinality({E \\in SUBSET (1..21) : \\A e \\in E : Assert(e # 2, \"e = 2\") /\\ e = 1}) = 2";
+        let err = compile_main(
+            "subsetmerged",
+            &[("Main", merged)],
+            &format!("{cfg}INVARIANT Inv\n"),
+        )
+        .expect_err("a check merged into an earlier one is still raised");
+        assert!(
+            format!("{err:?}").contains("too large to enumerate"),
+            "subsetmerged: {err:?}"
+        );
     }
 
     /// CommunityModules and TLCExt load from the generator itself when no --lib is given, and

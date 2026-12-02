@@ -5056,9 +5056,11 @@ impl<'a> Gen<'a> {
         for x in ys {
             // a probe, so evaluating P leaves no checks or memos behind
             let mut probe = cx.clone();
-            let (n, ne) = (probe.checks.len(), probe.err_at.len());
+            // counted per check raised, as one merged into an earlier check of the same
+            // condition leaves `checks` as long as it was
+            let raised = (probe.raised, probe.unlogged, probe.err_at.len());
             let env2 = bind(env, elem, Bind::Val(V::C(x.clone())));
-            let quiet = |p: &Cx| p.checks.len() == n && p.err_at.len() == ne;
+            let quiet = |p: &Cx| (p.raised, p.unlogged, p.err_at.len()) == raised;
             match self.ev(&mut probe, &env2, body) {
                 Ok(V::C(CV::Bool(true))) if quiet(&probe) => keep.push(x),
                 Ok(V::C(CV::Bool(false))) if quiet(&probe) => {}
