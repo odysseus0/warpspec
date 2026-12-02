@@ -63,8 +63,9 @@ pub fn eval_error(m: String) -> String {
 
 impl CV {
     /// The rank of a value's kind, which orders values of different kinds: an untyped model
-    /// value first, as TLC orders it before any other value, and tuples, records and
-    /// functions as one kind, since TLC compares them as functions
+    /// value first, as TLC orders it before any other value, tuples, records and functions
+    /// as one kind, since TLC compares them as functions, and listed and described finite
+    /// sets as one kind, since TLC compares them by their members
     fn kind(&self) -> u8 {
         match self {
             CV::Model(_) => 0,
@@ -73,7 +74,27 @@ impl CV {
             CV::Str(_) => 3,
             CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => 4,
             CV::Set(_) => 5,
+            CV::Sym(_) if self.count().is_some() => 5,
             CV::Sym(_) => 6,
+        }
+    }
+
+    /// How many members a finite set has, counted from its description without listing it;
+    /// none for an infinite set or a count past `u128`
+    fn count(&self) -> Option<u128> {
+        fn product<'a>(mut xs: impl Iterator<Item = &'a CV>) -> Option<u128> {
+            xs.try_fold(1u128, |acc, x| acc.checked_mul(x.count()?))
+        }
+        match self {
+            CV::Set(xs) => Some(xs.len() as u128),
+            CV::Sym(s) => match &**s {
+                Sym::FuncSet(d, c) => c.count()?.checked_pow(u32::try_from(d.count()?).ok()?),
+                Sym::RecSet(fs) => product(fs.iter().map(|(_, s)| s)),
+                Sym::Product(ss) => product(ss.iter()),
+                Sym::Subset(b) => 1u128.checked_shl(u32::try_from(b.count()?).ok()?),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -505,10 +526,33 @@ impl Ord for CV {
                 )
                 .then_with(|| self.fun_form().cmp(&o.fun_form()))
             }
+            _ if self.kind() == 5 && o.kind() == 5 => cmp_sets(self, o),
             (CV::Sym(a), CV::Sym(b)) => a.cmp(b),
             _ => self.kind().cmp(&o.kind()),
         }
     }
+}
+
+/// The most members two finite sets of one size may have for their order to list them
+const MAX_ORDER_LIST: u128 = 1 << 16;
+
+/// Two finite sets, either listed or described, in TLC's order: by size, then member by
+/// member in order. Sets of one size too large to list fall back to their descriptions,
+/// and so do two descriptions of one set, so the order stays total
+fn cmp_sets(a: &CV, b: &CV) -> Ordering {
+    let (x, y) = (a.count().unwrap(), b.count().unwrap());
+    x.cmp(&y).then_with(|| {
+        let members = match (x <= MAX_ORDER_LIST, a.elems(), b.elems()) {
+            (true, Ok(p), Ok(q)) => p.cmp(&q),
+            _ => Ordering::Equal,
+        };
+        members.then_with(|| match (a, b) {
+            (CV::Set(p), CV::Set(q)) => p.cmp(q),
+            (CV::Sym(p), CV::Sym(q)) => p.cmp(q),
+            (CV::Set(_), _) => Ordering::Less,
+            _ => Ordering::Greater,
+        })
+    })
 }
 
 impl PartialOrd for CV {

@@ -37,6 +37,18 @@
       ]
     },
     {
+      "path": "specs/regress/ChooseOrderSets.tla",
+      "models": [
+        {
+          "path": "specs/regress/ChooseOrderSets.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
       "path": "specs/regress/SelArm.tla",
       "models": [
         {
