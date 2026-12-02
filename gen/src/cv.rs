@@ -71,10 +71,9 @@ pub fn same_shape(a: &CV, b: &CV) -> bool {
         xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_shape(x, y))
     };
     match (a, b) {
-        (CV::Bool(_), CV::Bool(_))
-        | (CV::Int(_), CV::Int(_))
-        | (CV::Str(_), CV::Str(_))
-        | (CV::Model(_), CV::Model(_)) => true,
+        (CV::Bool(_), CV::Bool(_)) | (CV::Int(_), CV::Int(_)) | (CV::Str(_), CV::Str(_)) => true,
+        // TLC stops comparing model values of two different types
+        (CV::Model(m), CV::Model(n)) => model_type(m) == model_type(n),
         (CV::Tup(xs), CV::Tup(ys)) => all(xs, ys),
         (CV::Rec(fs), CV::Rec(gs)) => {
             fs.len() == gs.len()
@@ -98,6 +97,16 @@ pub fn same_shape(a: &CV, b: &CV) -> bool {
                     .all(|x| xs.first().or(ys.first()).is_some_and(|f| same_shape(f, x)))
         }
         _ => false,
+    }
+}
+
+/// The type of a typed model value: TLC types a model value named like `a_1` by its
+/// letter, and compares two model values of different types only to stop
+fn model_type(m: &str) -> Option<char> {
+    let mut cs = m.chars();
+    match (cs.next(), cs.next()) {
+        (Some(c), Some('_')) if c.is_ascii_alphabetic() => Some(c),
+        _ => None,
     }
 }
 

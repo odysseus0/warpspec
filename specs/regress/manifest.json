@@ -784,6 +784,38 @@
         {
           "path": "specs/regress/EmptyApplyArmReached.cfg",
           "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/EmptyApplyArmCase.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/ChooseArm.tla",
+      "models": [
+        {
+          "path": "specs/regress/ChooseArm.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 3,
+          "stateDepth": 2
+        },
+        {
+          "path": "specs/regress/ChooseArmEmpty.cfg",
+          "result": "evaluation error: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SelectRecFun.tla",
+      "models": [
+        {
+          "path": "specs/regress/SelectRecFun.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 5,
+          "stateDepth": 2
         }
       ]
     }

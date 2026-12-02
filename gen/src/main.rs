@@ -2005,20 +2005,6 @@ mod tests {
     fn runtime_sets_of_mixed_shapes_are_refused() {
         let behavior = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
         let cases: &[Case] = &[
-            // TLC: {[a |-> 0], [i \in {"a"} |-> 0]} has one element, so s takes 2 values
-            (
-                "recfun",
-                &[(
-                    "Main",
-                    r#"EXTENDS Naturals
-VARIABLES x, s
-Init == x = 0 /\ s = {}
-Next == \E n \in {0, 1} : x' = x /\ s' = IF x = n THEN {[a |-> x], [i \in {"a"} |-> x]} ELSE {[a |-> 0]}
-Inv == TRUE"#,
-                )],
-                behavior,
-                "cannot select between",
-            ),
             // TLC: CHOOSE takes <<1>> before <<0, 0>>, the shorter tuple first
             (
                 "tuplelen",
@@ -2032,6 +2018,23 @@ S == IF x = 0 THEN {<<x % 2, x % 2>>, <<(x % 2) + 1>>} ELSE {<<x % 2>>}
 Inv == (CHOOSE t \in S : TRUE) = (IF x = 0 THEN <<x % 2, x % 2>> ELSE <<x % 2>>)"#,
                 )],
                 behavior,
+                "cannot select between",
+            ),
+            // TLC: comparing the model values a_1 and b_1, of two types, is an error
+            (
+                "typedmodels",
+                &[(
+                    "Main",
+                    r#"EXTENDS Naturals
+CONSTANTS A, B
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 2
+Pick(n) == IF n = 0 THEN A ELSE B
+S == IF x = 0 THEN {Pick(x), Pick(1 - x)} ELSE {Pick(x)}
+Inv == (CHOOSE v \in S : TRUE) = Pick(x)"#,
+                )],
+                "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT A = a_1\nCONSTANT B = b_1\n",
                 "cannot select between",
             ),
         ];

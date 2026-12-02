@@ -5896,14 +5896,24 @@ impl<'a> Gen<'a> {
                 // the first element in value order that satisfies the body, as TLC picks;
                 // `domain` ranges over every set in that order
                 let mut cands = Vec::new();
+                // whether an earlier element satisfies the body: TLC stops there, so a later
+                // body's error is raised only where none does
+                let mut taken = C(CV::Bool(false));
                 for (e2, g, _) in self.bindings(cx, env, std::slice::from_ref(&**b))? {
-                    let Some(v) = self.member_ev(cx, &e2, &g, body)? else {
+                    let n = cx.conds.len();
+                    if let V::B(t) = &taken {
+                        cx.conds.push(format!("!({t})"));
+                    }
+                    let v = self.member_ev(cx, &e2, &g, body);
+                    cx.conds.truncate(n);
+                    let Some(v) = v? else {
                         continue;
                     };
                     let ok = self.and(cx, g, v)?;
                     if matches!(ok, C(CV::Bool(false))) {
                         continue;
                     }
+                    taken = self.or(cx, taken, ok.clone())?;
                     let x = match lookup(&e2, &b.names[0]) {
                         Some(Bind::Val(x)) => x.clone(),
                         _ => unreachable!(),
@@ -5913,6 +5923,11 @@ impl<'a> Gen<'a> {
                     if done {
                         break;
                     }
+                }
+                // TLC stops when no element satisfies the body; the last candidate below
+                // stands in for that state's value only
+                if !cands.is_empty() {
+                    self.check(cx, bv(&taken)?, Kind::Error);
                 }
                 let mut acc: Option<V> = None;
                 for (ok, x) in cands.into_iter().rev() {
