@@ -84,7 +84,7 @@ its fields.
 | `cached` | bool | The compiled model came from the content-addressed cache |
 | `gpu_model` | string or null | The GPU's name, null when nothing ran on a GPU |
 | `invariant_name` | string | Present exactly when `status` is `invariant` |
-| `error` | string | Present exactly when `status` is `error` or `unsupported`. Server paths are scrubbed |
+| `error` | string | Present exactly when `status` is `error` or `unsupported`. Server paths are scrubbed. When the search itself failed, it is the host's comma-separated `checker error:` list as printed (such as `encoding overflow` or `error evaluating invariant Inv`), which `warpspec` ranks into the same exit codes as a local run; when the generator refused the spec, it is the generator's report |
 | `trace` | array of strings | Reserved for counterexample traces; never sent by version 1 |
 
 A spec violation is a `200` with `status` other than `ok`; only gateway and backend failures use

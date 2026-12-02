@@ -1,5 +1,11 @@
 # warpspec remote: GPU checks without a local GPU
 
+The service is not hosted yet: nothing here has been deployed, and the `--remote` flag exists
+only in a `warpspec` built with the non-default `remote` feature
+(`cargo install --path cli --features remote`, or `cargo build -p warpspec --features remote`).
+It has no built-in address, so it needs `--remote-url` or `WARPSPEC_REMOTE_URL` pointing at a
+gateway you deployed yourself.
+
 `warpspec check --remote Spec.tla` sends the spec, its config and the local modules it uses to a
 Cloudflare Worker, which checks the caller's limits and forwards the request to a Modal app that
 generates the model, builds it for the GPU and runs it on an L40S or H100. Nothing runs, and
@@ -16,7 +22,7 @@ warpspec CLI ── HTTPS ──▶ Cloudflare Worker ──▶ Modal web app �
 |---|---|
 | `PROTOCOL.md` | The JSON wire protocol all three parts speak |
 | `SECURITY.md` | The untrusted-input review of `gen/` and the service's controls. Read it before opening the endpoint to the public; finding 1 still needs a fix in `gen/` |
-| `client/` | `warpspec-remote-client`, the Rust crate that bundles a spec and calls the gateway |
+| `client/` | `warpspec-remote-client`, the Rust crate (a member of the root workspace) that bundles a spec and calls the gateway; `cli/src/remote.rs` uses it |
 | `worker/` | The Cloudflare Worker and its `RateLimiterDO` Durable Object (TypeScript, Effect) |
 | `modal/` | The Modal app (`app.py`) and its Modal-free core (`warpspec_remote/`) |
 
@@ -31,9 +37,11 @@ warpspec CLI ── HTTPS ──▶ Cloudflare Worker ──▶ Modal web app �
    request's bytes to Modal unchanged.
 3. Modal's `api` function spawns `check_job` and waits up to 110 s for it. `check_job` looks the build up in the cache
    Volume by SHA-256 of the files, generator options, deploy fingerprint and PTX arch. On a miss
-   it calls `build_model`, which runs `tla-gpu-gen` (30 s), `scripts/build-ptx.sh sm_89` (90 s)
-   and the host build (90 s), and it caches the binary or a refusal that will always repeat. It
-   then calls the GPU function for the tier, which runs `gen-gpu-bfs` for at most 60 s.
+   it calls `build_model`, which runs `tla-gpu-gen` (30 s), `xtask build ptx sm_89` (90 s, from an xtask binary
+   the image builds) and the host build (90 s), and it caches the binary or a refusal that will
+   always repeat. A config with `PROPERTY` entries is refused as `unsupported` before any build,
+   since the GPU driver checks safety only, unless the request sets `skip_liveness`. It then calls
+   the GPU function for the tier, which runs `gen-gpu-bfs --no-trace` for at most 60 s.
 4. A check that finishes within 110 s comes back as `200`. Otherwise the client gets `202` with a
    job id and polls `GET /v1/jobs/{id}` through the Worker, at most once a second, and the Worker
    serves the result from the Durable Object once it has seen it.
@@ -48,8 +56,8 @@ Prerequisites: a Modal account with the CLI logged in (`modal token new`), a Clo
 with Wrangler logged in (`npx wrangler login`), `uv`, Node 22, and a checkout of this repository
 with the gitignored `third_party/CommunityModules` present, since the image copies its `modules/`.
 Deploy from a clean, committed tree. `app.py` bakes a fingerprint into every image, and every cache key
-includes it: `git rev-parse HEAD`, `-dirty` when `gen/`, `host/`, `kernels/`, `model/`, `scripts/` or
-`remote/modal/` has uncommitted changes, and a hash of the CommunityModules the image copies. A
+includes it: `git rev-parse HEAD`, `-dirty` when `Cargo.toml`, `Cargo.lock`, `gen/`, `host/`,
+`kernels/`, `model/`, `xtask/` or `remote/modal/` has uncommitted changes, and a hash of the CommunityModules the image copies. A
 container without the fingerprint refuses to start.
 
 ### 1. The shared secret
@@ -68,8 +76,9 @@ uv run modal deploy app.py
 curl -s https://<workspace>--warpspec-remote.modal.run/v1/health
 ```
 
-The first deploy builds the image: CUDA 12.8 devel, LLVM 21, Rust 1.100.0 and 1.99.1, cargo-oxide
-at the pinned `NVIDIA/cuda-rust` revision (`scripts/install-oxide.sh`), the generator, and one
+The first deploy builds the image: CUDA 12.8 devel, LLVM 21, Rust 1.100.0 and 1.99.1, the xtask
+binary, cargo-oxide at the pinned `NVIDIA/cuda-rust` revision (`xtask build install-oxide`), the
+generator (with the root workspace's manifest and members, since it is one of them), and one
 warm-up build of the kernel crate and the host with `model/gen/ewd998_n3.rs`. Later deploys reuse
 those layers until the Dockerfile steps or the copied sources change. The cache Volume
 `warpspec-remote-cache` is created on first use, and `prune_cache` runs daily to delete entries
@@ -106,18 +115,27 @@ The limits are plain vars in `wrangler.jsonc`; change them there and redeploy.
 
 ### 4. A check from a terminal
 
-Until `warpspec check --remote` is wired to `remote/client`, its example does the same:
-
 ```bash
+cargo install --path cli --features remote
 export WARPSPEC_REMOTE_URL=https://warpspec-remote-gateway.<subdomain>.workers.dev
 export WARPSPEC_API_KEY=...   # when API_KEYS is set
-cargo run --manifest-path remote/client/Cargo.toml --example check -- path/to/Spec.tla [Spec.cfg]
+warpspec check --remote path/to/Spec.tla [Spec.cfg] [--gpu-tier l40s|h100] [--json]
 ```
 
-It exits 0 when the check passes, 1 on an invariant violation or deadlock, and 2 when there is
-no verdict (`error` or `unsupported`). A config with a `PROPERTY` is refused as `unsupported`,
-since the GPU checks safety only; pass `--skip-liveness` to check its invariants anyway, and the
-output then says the properties were not checked.
+`--remote-url URL` overrides `WARPSPEC_REMOTE_URL`; plain `http://` is accepted only for
+loopback, so a key never crosses the network in the clear. `--skip-liveness`, `--int-bits`,
+`--slots` and `--compact` pass through within the protocol's bounds (`PROTOCOL.md`), and flags
+that only make sense locally (`--cpu`, `--gpu`, `--threads`, `--lib`, `--trace-limit`,
+`--cache-dir`, `--no-cache`, `--build-only`) are refused next to `--remote`.
+
+The report and exit codes are a local check's: 0 when it passes, 12 for a violated invariant,
+11 for a deadlock, 75 or 76 for an evaluation error in the search, 10 for a false `ASSUME`, and 1
+when there is no verdict (an unsupported spec, a full table, a refusal by the gateway, or a
+service that can't be reached; the JSON `error.kind` is then `generation`, `capacity`, `runner`
+or `remote`). The service sends TLC's three totals only, so the JSON `stats` hold `distinct`,
+`generated` and `depth`, and there is no counterexample trace. A config with a `PROPERTY` is
+refused as `unsupported`, since the GPU checks safety only; pass `--skip-liveness` to check its
+invariants anyway, and the report then notes that the properties were not checked.
 
 ### Operating it
 
@@ -167,8 +185,9 @@ GPU-seconds, about $7.80 or $15.80. Modal's `max_containers` caps concurrency as
 ## Development
 
 ```bash
-# Rust client
-cd remote/client && cargo fmt --check && cargo clippy --all-targets && cargo test
+# Rust client, and the CLI against a mock gateway
+cargo clippy -p warpspec-remote-client --all-targets && cargo test -p warpspec-remote-client
+cargo clippy -p warpspec --features remote --all-targets && cargo test -p warpspec --features remote --test remote
 
 # Modal backend, without Modal or a GPU
 cd remote/modal && uv sync && uv run ruff check . && uv run pytest

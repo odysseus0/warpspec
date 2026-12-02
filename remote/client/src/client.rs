@@ -84,6 +84,12 @@ impl BaseUrl {
     }
 }
 
+impl fmt::Display for BaseUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// An API key, never printed
 #[derive(Clone, PartialEq, Eq)]
 pub struct ApiKey(String);
