@@ -89,7 +89,11 @@ impl CV {
         match self {
             CV::Set(xs) => Some(xs.len() as u128),
             CV::Sym(s) => match &**s {
-                Sym::FuncSet(d, c) => c.count()?.checked_pow(u32::try_from(d.count()?).ok()?),
+                // the one function on an empty domain, whatever the codomain
+                Sym::FuncSet(d, c) => match d.count()? {
+                    0 => Some(1),
+                    n => c.count()?.checked_pow(u32::try_from(n).ok()?),
+                },
                 Sym::RecSet(fs) => product(fs.iter().map(|(_, s)| s)),
                 Sym::Product(ss) => product(ss.iter()),
                 Sym::Subset(b) => 1u128.checked_shl(u32::try_from(b.count()?).ok()?),
@@ -239,6 +243,9 @@ impl CV {
             CV::Sym(s) => match &**s {
                 Sym::FuncSet(d, c) => {
                     let d = d.elems()?;
+                    if d.is_empty() {
+                        return Ok(vec![CV::fun(vec![])]);
+                    }
                     let c = c.elems()?;
                     let mut out = vec![vec![]];
                     for k in &d {
@@ -527,7 +534,10 @@ impl Ord for CV {
                 )
                 .then_with(|| self.fun_form().cmp(&o.fun_form()))
             }
-            _ if self.kind() == 5 && o.kind() == 5 => cmp_sets(self, o),
+            // values of different kinds order by kind before any form compares them, so two
+            // descriptions, one finite and one not, cannot order apart from their kinds
+            _ if self.kind() != o.kind() => self.kind().cmp(&o.kind()),
+            _ if self.kind() == 5 => cmp_sets(self, o),
             (CV::Sym(a), CV::Sym(b)) => a.cmp(b),
             _ => self.kind().cmp(&o.kind()),
         }

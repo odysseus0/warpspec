@@ -49,6 +49,27 @@
       ]
     },
     {
+      "path": "specs/regress/EmptyDomainOrderCycle.tla",
+      "models": [
+        {
+          "path": "specs/regress/EmptyDomainOrderCycle.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/RecordInFunctionSubset.tla",
+      "models": [
+        {
+          "path": "specs/regress/RecordInFunctionSubset.cfg",
+          "result": "safety failure: Inv"
+        }
+      ]
+    },
+    {
       "path": "specs/regress/SelArm.tla",
       "models": [
         {

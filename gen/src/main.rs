@@ -2052,14 +2052,16 @@ mod tests {
             "tlcorder",
             &[(
                 "Main",
-                r#"EXTENDS FiniteSets
+                r#"EXTENDS FiniteSets, Naturals
 ASSUME (CHOOSE t \in {<<0, 0>>, <<1>>} : TRUE) = <<1>>
 ASSUME (CHOOSE E \in SUBSET {1, 2} : 2 \in E) = {2}
 ASSUME (CHOOSE r \in {[a |-> 0, b |-> 0], [z |-> 1]} : TRUE) = [z |-> 1]
 ASSUME (CHOOSE f \in {[i \in {2, 3} |-> 0], [i \in {5} |-> 0]} : TRUE) = [i \in {5} |-> 0]
 ASSUME (CHOOSE f \in {<<0, 0>>, [i \in {7} |-> 0]} : TRUE) = [i \in {7} |-> 0]
 ASSUME [a |-> 0] = [i \in {"a"} |-> 0]
-ASSUME Cardinality({[a |-> 0], [i \in {"a"} |-> 0]}) = 1"#,
+ASSUME Cardinality({[a |-> 0], [i \in {"a"} |-> 0]}) = 1
+ASSUME Cardinality({[{} -> Nat], [{1} -> {0, 1}]} \cup {{<<0>>, <<1>>, <<2>>}, [{} -> Nat]}) = 3
+ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
             )],
             "",
         );
@@ -2078,16 +2080,11 @@ ASSUME Cardinality({[a |-> 0], [i \in {"a"} |-> 0]}) = 1"#,
         );
         assert!(err.contains("ASSUME 1 is false"), "{err}");
         // TLC orders these by members this order cannot see: sets of one size too large to
-        // list, a set of one member whose member is too large to list, and one set in two forms
+        // list, and one set in two forms
         for (name, body) in [
             (
                 "large",
                 r#"ASSUME (CHOOSE S \in {(1..512) \X (1..256), (2..257) \X (1..512)} : TRUE) # {}"#,
-            ),
-            (
-                "unlisted",
-                r#"S == {{<<0, 0, 0>>}, [{} -> SUBSET (1..21)], {0} \X {0}}
-ASSUME S # {}"#,
             ),
             (
                 "forms",
