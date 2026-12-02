@@ -2046,6 +2046,29 @@ Inv == (CHOOSE v \in S : TRUE) = Pick(x)"#,
         }
     }
 
+    /// TLC evaluates a function's entry only when the function is applied to it, so an entry
+    /// that may raise TLC's error is refused rather than raised where the function is built
+    #[test]
+    fn function_entries_that_may_fail_are_refused() {
+        let main = r#"EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 2
+Empty == [n \in {} |-> 0]
+F == [i \in 0..1 |-> IF i = x THEN Empty[x] ELSE 0]
+Inv == F[1 - x] = 0"#;
+        let err = compile_main(
+            "lazyfun",
+            &[("Main", main)],
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        )
+        .expect_err("TLC passes, reading only the entry that does not fail");
+        assert!(
+            format!("{err:?}").contains("TLC evaluates only when applied"),
+            "{err:?}"
+        );
+    }
+
     /// CommunityModules and TLCExt load from the generator itself when no --lib is given, and
     /// a module of the same name in the spec's directory replaces the built-in one
     #[test]

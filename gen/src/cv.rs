@@ -100,12 +100,13 @@ pub fn same_shape(a: &CV, b: &CV) -> bool {
     }
 }
 
-/// The type of a typed model value: TLC types a model value named like `a_1` by its
-/// letter, and compares two model values of different types only to stop
+/// The type of a typed model value: TLC types a model value whose name is longer than two
+/// characters with `_` second, such as `a_1`, by its first character, and compares two model
+/// values of different types only to stop
 fn model_type(m: &str) -> Option<char> {
     let mut cs = m.chars();
-    match (cs.next(), cs.next()) {
-        (Some(c), Some('_')) if c.is_ascii_alphabetic() => Some(c),
+    match (cs.next(), cs.next(), cs.next()) {
+        (Some(c), Some('_'), Some(_)) => Some(c),
         _ => None,
     }
 }

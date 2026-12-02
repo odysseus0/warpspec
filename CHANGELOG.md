@@ -12,6 +12,7 @@
 - Apply an empty function to a runtime argument as TLC's evaluation error where it is reached, rather than refusing the spec, and select between sets of runtime members of different sizes when the members share one shape
 - Fix an `IF` or `CASE` arm that TLC cannot evaluate, such as one applying a function outside its domain, failing every state that evaluates the expression; it is now TLC's error only in states that take the arm
 - Fix a runtime `CHOOSE` that raised the error of its body on an element after the one it chose, or took an element when none satisfied it, where TLC stops
+- An operand TLC skips, such as a conjunct after a false one or the right side of a false implication, raises its evaluation error only where it is reached; a function entry that may raise one is refused, as TLC evaluates entries only when applied
 
 ## [0.1.0] - 2026-12-01
 

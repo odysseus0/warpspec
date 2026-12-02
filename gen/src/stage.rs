@@ -105,6 +105,9 @@ pub struct Cx {
     /// How many checks were raised through `check`, and how many were pushed past it
     pub raised: usize,
     pub unlogged: usize,
+    /// How many evaluation errors were raised in place of an operand TLC evaluates only under a
+    /// condition, such as an IF arm or a later conjunct, by `Gen::raise_under`
+    pub raised_under: usize,
     /// The temp holding each conjunction of conds a check was guarded by
     pub guard_tmps: HashMap<String, String>,
     /// The temp already bound to each `type = expr` on this branch, so a repeat reuses it
@@ -1556,6 +1559,30 @@ impl<'a> Gen<'a> {
                 Self::under(cx, "false", true, |cx| self.ev(cx, env, x))
             }
             _ => self.ev(cx, env, x),
+        }
+    }
+
+    /// TLC's evaluation error in an operand it evaluates only where `ok` fails, raised there
+    fn raise_under(&self, cx: &mut Cx, ok: String) {
+        cx.raised_under += 1;
+        self.check(cx, ok, Kind::Error);
+    }
+
+    /// A conjunct (`want`) or disjunct after `acc`, which TLC evaluates only where `acc` leaves
+    /// the result open: an evaluation error is raised there, and the value standing in for the
+    /// operand decides nothing, as `acc` alone decides everywhere else
+    fn ev_junct(&self, cx: &mut Cx, env: &Env<'a>, acc: &V, want: bool, x: &'a Ast) -> R<V> {
+        match self.ev_after(cx, env, acc, want, x) {
+            Err(m) if is_eval_error(&m) && matches!(acc, V::B(_)) => {
+                let closed = if want {
+                    self.not(cx, acc.clone())?
+                } else {
+                    acc.clone()
+                };
+                self.raise_under(cx, bv(&closed)?);
+                Ok(V::C(CV::Bool(!want)))
+            }
+            r => r,
         }
     }
 
@@ -5670,7 +5697,7 @@ impl<'a> Gen<'a> {
                 for x in xs {
                     // TLC stops at the first false conjunct, so a later one's checks need the
                     // earlier ones to hold
-                    let v = self.ev_after(cx, env, &acc, true, x)?;
+                    let v = self.ev_junct(cx, env, &acc, true, x)?;
                     acc = self.and(cx, acc, v)?;
                     if matches!(acc, C(CV::Bool(false))) {
                         break;
@@ -5681,7 +5708,7 @@ impl<'a> Gen<'a> {
             Ast::Or(xs) => {
                 let mut acc = C(CV::Bool(false));
                 for x in xs {
-                    let v = self.ev_after(cx, env, &acc, false, x)?;
+                    let v = self.ev_junct(cx, env, &acc, false, x)?;
                     acc = self.or(cx, acc, v)?;
                     if matches!(acc, C(CV::Bool(true))) {
                         break;
@@ -5753,11 +5780,11 @@ impl<'a> Gen<'a> {
                         match (x, y) {
                             (Ok(x), Ok(y)) => self.select(cx, &cv, x, y)?,
                             (Err(m), Ok(y)) if is_eval_error(&m) => {
-                                self.check(cx, format!("!{cs}"), Kind::Error);
+                                self.raise_under(cx, format!("!{cs}"));
                                 y
                             }
                             (Ok(x), Err(m)) if is_eval_error(&m) => {
-                                self.check(cx, cs, Kind::Error);
+                                self.raise_under(cx, cs);
                                 x
                             }
                             (x, y) => {
@@ -5788,7 +5815,7 @@ impl<'a> Gen<'a> {
                         Ok(v) => Ok(Some(v)),
                         Err(m) if is_eval_error(&m) => {
                             let ok = self.not(cx, here.clone())?;
-                            self.check(cx, bv(&ok)?, Kind::Error);
+                            self.raise_under(cx, bv(&ok)?);
                             unevaluable.get_or_insert(m);
                             Ok(None)
                         }
@@ -6065,7 +6092,21 @@ impl<'a> Gen<'a> {
                     } else {
                         CV::Tup(key)
                     };
-                    kv.push((k, self.ev(cx, &e2, body)?));
+                    // TLC evaluates an entry only when the function is applied to it, so an
+                    // error it raises is refused rather than raised wherever the function is built
+                    let n = cx.raised_under;
+                    let v = self
+                        .ev(cx, &e2, body)
+                        .map_err(|m| match is_eval_error(&m) {
+                            true => {
+                                format!("a function entry TLC evaluates only when applied: {m}")
+                            }
+                            false => m,
+                        })?;
+                    if cx.raised_under != n {
+                        return Err("a function entry that may raise TLC's error, which TLC evaluates only when applied".into());
+                    }
+                    kv.push((k, v));
                 }
                 kv.sort_by(|a, b| a.0.cmp(&b.0));
                 let like = if kv
@@ -6495,7 +6536,7 @@ impl<'a> Gen<'a> {
                 return Ok(C(CV::Bool(true)));
             }
             let nx = self.not(cx, x.clone())?;
-            let y = self.ev_after(cx, env, &x, true, b)?;
+            let y = self.ev_junct(cx, env, &x, true, b)?;
             return self.or(cx, nx, y);
         }
         let x = self.ev(cx, env, a)?;
