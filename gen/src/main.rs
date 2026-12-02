@@ -782,35 +782,7 @@ fn describe(t: &Ty) -> String {
     }
 }
 
-/// A compile that finished, or one to repeat with the CONSTRAINT conjuncts from an index on
-/// kept residual
-enum Staged {
-    Done(Box<Model>, Report),
-    ResidualFrom(usize),
-}
-
-/// Compiles the spec. TLC evaluates a CONSTRAINT's conjuncts in order, so a conjunct that may
-/// raise TLC's error must not be skipped by a later conjunct taken as a bound; when staging
-/// finds one, the compile repeats with every conjunct after it kept residual
 fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model, Report)> {
-    let mut residual_from = usize::MAX;
-    loop {
-        match compile_with(args, extra, residual_from)? {
-            Staged::Done(model, report) => return Ok((*model, report)),
-            Staged::ResidualFrom(i) => {
-                // a repeat records the values it widens by itself
-                stage::WIDEN.with(|w| w.borrow_mut().clear());
-                residual_from = i;
-            }
-        }
-    }
-}
-
-fn compile_with(
-    args: &Args,
-    extra: &BTreeMap<String, BTreeSet<CV>>,
-    residual_from: usize,
-) -> Result<Staged> {
     let dir = args.spec.parent().unwrap_or(Path::new(".")).to_path_buf();
     let name = args.spec.file_stem().unwrap().to_string_lossy().to_string();
     let mut modules = Vec::new();
@@ -1050,18 +1022,18 @@ fn compile_with(
         g.conjuncts(&d.body, &None, &mut con_conj).map_err(e)?;
     }
     let mut residual = Vec::new();
-    // the index of the last conjunct taken as a bound, which a residual conjunct before it
-    // that may raise TLC's error must not be skipped by
-    let mut last_bound = None;
-    for (i, (a, env)) in con_conj.iter().enumerate() {
-        if i < residual_from
+    // TLC evaluates a constraint's conjuncts in order and stops at the first false one, so a
+    // conjunct is a bound only while every one before it is: a bound after a residual conjunct
+    // would prune a successor before TLC evaluates that conjunct on it, and narrow the types
+    // it is staged under, hiding an error TLC raises there
+    for (a, env) in &con_conj {
+        if residual.is_empty()
             && let Some((path, is_len, lo, hi)) = g.bound_atom(env, a)
             && Gen::apply_bound(&mut types, &path, is_len, lo, hi, true)
         {
-            last_bound = Some(i);
             continue;
         }
-        residual.push((i, *a, env.clone()));
+        residual.push((*a, env.clone()));
     }
     for (a, env) in &inv_conj {
         if let Some((path, is_len, lo, hi)) = g.bound_atom(env, a) {
@@ -1360,13 +1332,8 @@ fn compile_with(
     } else {
         let mut cx = Cx::on("t");
         let mut parts = Vec::new();
-        for (i, a, env) in &residual {
-            let errors = cx.errors_raised;
-            let v = g.ev(&mut cx, env, a).map_err(e)?;
-            if cx.errors_raised > errors && last_bound.is_some_and(|b| b > *i) {
-                return Ok(Staged::ResidualFrom(i + 1));
-            }
-            match v {
+        for (a, env) in &residual {
+            match g.ev(&mut cx, env, a).map_err(e)? {
                 V::C(CV::Bool(true)) => {}
                 V::C(CV::Bool(false)) => parts.push("false".to_string()),
                 V::B(c) => parts.push(c),
@@ -1461,7 +1428,7 @@ fn compile_with(
         notes,
         types: type_lines,
     };
-    Ok(Staged::Done(Box::new(model), report))
+    Ok((model, report))
 }
 
 fn main() -> Result<()> {

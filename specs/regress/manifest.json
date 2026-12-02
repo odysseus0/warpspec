@@ -789,6 +789,15 @@
           "result": "evaluation error"
         }
       ]
+    },
+    {
+      "path": "specs/regress/ConstraintBoundHidesField.tla",
+      "models": [
+        {
+          "path": "specs/regress/ConstraintBoundHidesField.cfg",
+          "result": "evaluation error"
+        }
+      ]
     }
   ]
 }
