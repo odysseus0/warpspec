@@ -42,6 +42,8 @@ It prints `file`, `accept` or `reject` and the first error, one line per file. `
 
 It also runs `syntax/tests/sema.rs`, which checks the fixtures under `syntax/tests/fixtures/sema` and the parse fixtures that fail semantic checks against SANY: every semantic error SANY reports for the rejected ones, with location and message, and for the accepted ones the size of the graph and selected entries of its dump. `PrecPrimePrime` (`x''`) passes the generator; SANY rejects it with a level error.
 
+The level checker (`syntax/src/sema/level.rs`), a port of SANY's `levelCheck` methods, has unit tests that build small semantic graphs by hand and check the levels, Leibniz flags and level errors SANY gives for the same TLA+ text: a parameter used at action level, primed and `ENABLED` parameters, `[]` of an action, a variable in an `ASSUME`, a recursive operator with a primed argument, a definition shared across a recursive section, and an `INSTANCE` of a non-constant module.
+
 To parse any set of modules and time it, run:
 
 ```sh

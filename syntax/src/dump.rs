@@ -24,6 +24,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fmt::Write;
 
 use crate::sema::graph::{Graph, Node, NodeId, NodeKind, OpDefKind, Subst};
+use crate::sema::level;
 
 /// The dump of the root module `root` (the last module SANY analyzes)
 pub fn dump(graph: &Graph, modules: &[NodeId], root: &str) -> Vec<String> {
@@ -152,9 +153,9 @@ impl Walk<'_> {
         ids.iter().map(|&id| self.export(id)).collect()
     }
 
-    /// The `level` child, present only when SANY level-checked the node
-    fn level(node: &Node) -> Option<String> {
-        (node.level.checked != 0).then(|| leaf("level", &node.level.level.to_string()))
+    /// The `level` child, present only when SANY's `getLevel()` does not throw
+    fn level(&self, id: NodeId) -> Option<String> {
+        level::exported_level(self.graph, id).map(|level| leaf("level", &level.to_string()))
     }
 
     fn substs(&mut self, substs: &[Subst]) -> String {
@@ -175,7 +176,7 @@ impl Walk<'_> {
         let graph = self.graph;
         let node = &graph[id];
         let tag = entry_tag(node).expect("an entry node");
-        let mut kids: Vec<String> = Self::level(node).into_iter().collect();
+        let mut kids: Vec<String> = self.level(id).into_iter().collect();
         match &node.kind {
             NodeKind::OpDef(def) => {
                 kids.push(leaf("uniquename", &def.name));
@@ -299,7 +300,7 @@ impl Walk<'_> {
     fn inline(&mut self, id: NodeId) -> String {
         let graph = self.graph;
         let node = &graph[id];
-        let mut kids: Vec<String> = Self::level(node).into_iter().collect();
+        let mut kids: Vec<String> = self.level(id).into_iter().collect();
         let tag = match &node.kind {
             NodeKind::OpAppl(appl) => {
                 kids.push(element("operator", vec![self.reference(appl.operator)]));

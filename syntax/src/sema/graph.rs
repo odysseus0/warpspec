@@ -377,6 +377,11 @@ pub struct Module {
     pub is_standard: bool,
     /// The OpDefNodes of open RECURSIVE sections, for `ModuleNode.levelCheck`
     pub recursive_decls: Vec<NodeId>,
+    /// `opDefsInRecursiveSection`: every `OpDefNode` created while generating this module
+    /// whose `recursiveSection` is set (the RECURSIVE declarations and the definitions in
+    /// their sections, including LET definitions), in creation order, so that each section's
+    /// nodes are contiguous; `ModuleNode.levelCheck` checks these sections first
+    pub op_defs_in_recursive_section: Vec<NodeId>,
     /// The `OpDefNode`s in the module's top-level context that are definitions
     /// (`UserDefinedOpKind`, `ModuleInstanceKind`) in context order, for `levelCheck`
     pub context_defs: Vec<NodeId>,
