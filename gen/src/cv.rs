@@ -46,6 +46,10 @@ pub type R<T> = Result<T, String>;
 /// The most elements a set may have for its SUBSET to be listed
 pub const MAX_SUBSET_BASE: usize = 20;
 
+/// The most elements a set may have for its SUBSET to be held listed rather than as `SUBSET b`:
+/// each powerset then has one form, so equal sets compare, dedup and test membership as equal
+pub const LISTED_SUBSET_BASE: usize = 12;
+
 /// The start of a message for an error TLC's evaluation reports too, such as applying a
 /// function outside its domain, as opposed to something the generator cannot lower
 pub const EVAL_ERROR: &str = "evaluation error: ";
@@ -55,10 +59,50 @@ pub fn eval_error(m: String) -> String {
 }
 
 impl CV {
-    pub fn set(mut xs: Vec<CV>) -> CV {
+    /// The set of `xs`; a powerset of more than `LISTED_SUBSET_BASE` elements takes its
+    /// `SUBSET b` form, the one `CV::powerset` gives it
+    pub fn set(xs: Vec<CV>) -> CV {
+        let s = CV::listed(xs);
+        match s.powerset_base() {
+            Some(b) if b.len() > LISTED_SUBSET_BASE => CV::Sym(Box::new(Sym::Subset(CV::Set(b)))),
+            _ => s,
+        }
+    }
+
+    /// The set of `xs`, listed whatever it is
+    fn listed(mut xs: Vec<CV>) -> CV {
         xs.sort();
         xs.dedup();
         CV::Set(xs)
+    }
+
+    /// `SUBSET b`, listed when `b` is listed with at most `LISTED_SUBSET_BASE` elements and
+    /// held as `SUBSET b` otherwise, so the two forms never hold the same value
+    pub fn powerset(b: CV) -> CV {
+        let small = matches!(&b, CV::Set(xs) if xs.len() <= LISTED_SUBSET_BASE);
+        let sub = CV::Sym(Box::new(Sym::Subset(b)));
+        match sub.elems() {
+            Ok(xs) if small => CV::Set(xs),
+            _ => sub,
+        }
+    }
+
+    /// The members of `b` when this listed set is `SUBSET b`: its members are sets, and there
+    /// are 2^n of them for the n values they hold between them
+    pub fn powerset_base(&self) -> Option<Vec<CV>> {
+        let CV::Set(xs) = self else { return None };
+        if !xs.len().is_power_of_two() {
+            return None;
+        }
+        let mut all = Vec::new();
+        for x in xs {
+            let CV::Set(ys) = x else { return None };
+            all.extend(ys.iter().cloned());
+        }
+        let CV::Set(b) = CV::listed(all) else {
+            unreachable!()
+        };
+        (b.len() < usize::BITS as usize && xs.len() == 1 << b.len()).then_some(b)
     }
 
     /// The union of two constant sets, kept described when either is infinite
@@ -234,7 +278,7 @@ impl CV {
                                 .collect(),
                         ));
                     }
-                    let CV::Set(xs) = CV::set(out) else {
+                    let CV::Set(xs) = CV::listed(out) else {
                         unreachable!()
                     };
                     Ok(xs)

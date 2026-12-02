@@ -2053,6 +2053,31 @@ mod tests {
         );
     }
 
+    /// One powerset is one value whichever way it is reached: listed by SUBSET, by a filter
+    /// or by listing its members, and held as SUBSET past 12 members of its base
+    #[test]
+    fn powersets_take_one_form() {
+        let main = r#"EXTENDS Naturals, FiniteSets
+ASSUME Cardinality({SUBSET {1}, {{}, {1}}}) = 1
+ASSUME {E \in SUBSET (1..13) : TRUE} = SUBSET (1..13)
+ASSUME Cardinality({{E \in SUBSET (1..13) : TRUE}, SUBSET (1..13)}) = 1
+ASSUME (SUBSET {1}) \in SUBSET SUBSET {1, 2}"#;
+        let ok = compile_main("powersets", &[("Main", main)], "");
+        assert!(ok.is_ok(), "{ok:?}");
+        let wrong = compile_main(
+            "powersetsdiffer",
+            &[(
+                "Main",
+                "EXTENDS Naturals\nASSUME SUBSET (1..13) = SUBSET (1..14)",
+            )],
+            "",
+        );
+        assert!(
+            format!("{:?}", wrong.err()).contains("ASSUME 1 is false"),
+            "different powersets must differ"
+        );
+    }
+
     /// CommunityModules and TLCExt load from the generator itself when no --lib is given, and
     /// a module of the same name in the spec's directory replaces the built-in one
     #[test]

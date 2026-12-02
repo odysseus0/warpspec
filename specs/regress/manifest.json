@@ -742,6 +742,18 @@
           "stateDepth": 1
         }
       ]
+    },
+    {
+      "path": "specs/regress/SubsetFilterForms.tla",
+      "models": [
+        {
+          "path": "specs/regress/SubsetFilterForms.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
     }
   ]
 }

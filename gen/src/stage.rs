@@ -2095,6 +2095,10 @@ impl<'a> Gen<'a> {
                 if let CV::Sym(sym) = sc {
                     return self.mem_sym(cx, x, sym);
                 }
+                // a listed SUBSET is tested as one, by its members, not member by member
+                if let Some(b) = sc.powerset_base() {
+                    return self.mem_sym(cx, x, &Sym::Subset(CV::Set(b)));
+                }
                 let xs = sc.elems()?;
                 match x {
                     I(c) => {
@@ -5074,13 +5078,8 @@ impl<'a> Gen<'a> {
                 _ => return Ok(None),
             }
         }
-        let sub = CV::Sym(Box::new(Sym::Subset(CV::set(keep))));
-        // listed when the generic filter would have listed it, so the value is the same one
-        // that filtering SUBSET of a small Y gives, and equal to the sets it equals
-        Ok(Some(V::C(match sub.elems() {
-            Ok(xs) => CV::set(xs),
-            Err(_) => sub,
-        })))
+        // in the one form any SUBSET of the same set takes, so it equals the sets it equals
+        Ok(Some(V::C(CV::powerset(CV::set(keep)))))
     }
 
     /// Raises TLC's error for a runtime argument outside a function's domain `dom`: a range
@@ -5755,7 +5754,7 @@ impl<'a> Gen<'a> {
             Ast::Prefix(op, x) => {
                 let v = self.ev(cx, env, x)?;
                 match (*op, v) {
-                    ("SUBSET", C(c)) => C(CV::Sym(Box::new(Sym::Subset(c)))),
+                    ("SUBSET", C(c)) => C(CV::powerset(c)),
                     ("SUBSET", v @ (V::Set(..) | V::Elems(_))) => V::X(Box::new(SetX::Subset(v))),
                     // a member that is infinite keeps the union described
                     ("UNION", C(c)) => {
