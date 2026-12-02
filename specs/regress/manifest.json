@@ -754,6 +754,18 @@
           "stateDepth": 1
         }
       ]
+    },
+    {
+      "path": "specs/regress/SubsetListedMember.tla",
+      "models": [
+        {
+          "path": "specs/regress/SubsetListedMember.cfg",
+          "result": "success",
+          "distinctStates": 3,
+          "totalStates": 5,
+          "stateDepth": 2
+        }
+      ]
     }
   ]
 }

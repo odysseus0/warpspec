@@ -2061,7 +2061,9 @@ mod tests {
 ASSUME Cardinality({SUBSET {1}, {{}, {1}}}) = 1
 ASSUME {E \in SUBSET (1..13) : TRUE} = SUBSET (1..13)
 ASSUME Cardinality({{E \in SUBSET (1..13) : TRUE}, SUBSET (1..13)}) = 1
-ASSUME (SUBSET {1}) \in SUBSET SUBSET {1, 2}"#;
+ASSUME (SUBSET {1}) \in SUBSET SUBSET {1, 2}
+ASSUME Cardinality({{E \in SUBSET [a : 1..21] : \A e \in E : e.a = 1}, SUBSET [a : {1}]}) = 1
+ASSUME (SUBSET (1..13)) \in SUBSET {E \in SUBSET (1..21) : \A e \in E : e <= 13}"#;
         let ok = compile_main("powersets", &[("Main", main)], "");
         assert!(ok.is_ok(), "{ok:?}");
         let wrong = compile_main(

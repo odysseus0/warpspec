@@ -50,6 +50,9 @@ pub const MAX_SUBSET_BASE: usize = 20;
 /// each powerset then has one form, so equal sets compare, dedup and test membership as equal
 pub const LISTED_SUBSET_BASE: usize = 12;
 
+/// The most members a described finite set may have for a SUBSET of it to list it as its base
+const MAX_LISTED_BASE: u128 = 1 << 16;
+
 /// The start of a message for an error TLC's evaluation reports too, such as applying a
 /// function outside its domain, as opposed to something the generator cannot lower
 pub const EVAL_ERROR: &str = "evaluation error: ";
@@ -79,11 +82,41 @@ impl CV {
     /// `SUBSET b`, listed when `b` is listed with at most `LISTED_SUBSET_BASE` elements and
     /// held as `SUBSET b` otherwise, so the two forms never hold the same value
     pub fn powerset(b: CV) -> CV {
+        // a finite base held as a description, such as [a : {1}], is listed first, so equal
+        // powersets share one base
+        let b = match b {
+            CV::Sym(_) if b.count().is_some_and(|n| n <= MAX_LISTED_BASE) => {
+                b.elems().map(CV::Set).unwrap_or(b)
+            }
+            b => b,
+        };
         let small = matches!(&b, CV::Set(xs) if xs.len() <= LISTED_SUBSET_BASE);
         let sub = CV::Sym(Box::new(Sym::Subset(b)));
+        if !small {
+            return sub;
+        }
         match sub.elems() {
-            Ok(xs) if small => CV::Set(xs),
-            _ => sub,
+            Ok(xs) => CV::Set(xs),
+            Err(_) => sub,
+        }
+    }
+
+    /// How many members a finite set has, counted from its description without listing it;
+    /// none for an infinite set or a count past `u128`
+    fn count(&self) -> Option<u128> {
+        fn product<'a>(mut xs: impl Iterator<Item = &'a CV>) -> Option<u128> {
+            xs.try_fold(1u128, |acc, x| acc.checked_mul(x.count()?))
+        }
+        match self {
+            CV::Set(xs) => Some(xs.len() as u128),
+            CV::Sym(s) => match &**s {
+                Sym::FuncSet(d, c) => c.count()?.checked_pow(u32::try_from(d.count()?).ok()?),
+                Sym::RecSet(fs) => product(fs.iter().map(|(_, s)| s)),
+                Sym::Product(ss) => product(ss.iter()),
+                Sym::Subset(b) => 1u128.checked_shl(u32::try_from(b.count()?).ok()?),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -401,6 +434,16 @@ impl CV {
                 Sym::Subset(b) => match self {
                     CV::Set(xs) => {
                         for x in xs {
+                            if !x.member(b)? {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    }
+                    // a described set, such as SUBSET (1..13), by its members, refused when it
+                    // has too many to list
+                    CV::Sym(_) => {
+                        for x in self.elems()? {
                             if !x.member(b)? {
                                 return Ok(false);
                             }

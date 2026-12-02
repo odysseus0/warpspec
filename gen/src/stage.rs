@@ -2095,8 +2095,10 @@ impl<'a> Gen<'a> {
                 if let CV::Sym(sym) = sc {
                     return self.mem_sym(cx, x, sym);
                 }
-                // a listed SUBSET is tested as one, by its members, not member by member
-                if let Some(b) = sc.powerset_base() {
+                // a listed SUBSET is tested as one, by a set's members, not member by member
+                if matches!(x, Set(..))
+                    && let Some(b) = sc.powerset_base()
+                {
                     return self.mem_sym(cx, x, &Sym::Subset(CV::Set(b)));
                 }
                 let xs = sc.elems()?;
