@@ -73,7 +73,7 @@ impl CV {
     }
 
     /// The set of `xs`, listed whatever it is
-    fn listed(mut xs: Vec<CV>) -> CV {
+    pub fn listed(mut xs: Vec<CV>) -> CV {
         xs.sort();
         xs.dedup();
         CV::Set(xs)

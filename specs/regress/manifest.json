@@ -766,6 +766,18 @@
           "stateDepth": 2
         }
       ]
+    },
+    {
+      "path": "specs/regress/EnumLargeSubset.tla",
+      "models": [
+        {
+          "path": "specs/regress/EnumLargeSubset.cfg",
+          "result": "success",
+          "distinctStates": 3,
+          "totalStates": 5,
+          "stateDepth": 2
+        }
+      ]
     }
   ]
 }

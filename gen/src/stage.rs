@@ -2520,6 +2520,18 @@ impl<'a> Gen<'a> {
                     }
                     acc
                 }
+                // an enum is in the powerset when its value is one of the universe's members
+                // that is, listed rather than canonical so the test does not come back here
+                E(u, _) => {
+                    let s = CV::Sym(Box::new(sym.clone()));
+                    let mut sub = Vec::new();
+                    for v in &u.list {
+                        if v.member(&s)? {
+                            sub.push(v.clone());
+                        }
+                    }
+                    return self.mem(cx, x, &C(CV::listed(sub)));
+                }
                 _ => C(CV::Bool(false)),
             },
             Sym::RecSet(fs) => match x {
