@@ -51,6 +51,16 @@ pub fn eval_error(m: String) -> String {
     format!("{EVAL_ERROR}{m}")
 }
 
+/// The type of a typed model value: TLC types a model value named like `a_1` by its
+/// letter, and stops when it compares one with a value of another type
+pub fn model_type(m: &str) -> Option<char> {
+    let mut cs = m.chars();
+    match (cs.next(), cs.next()) {
+        (Some(c), Some('_')) if c.is_ascii_alphabetic() => Some(c),
+        _ => None,
+    }
+}
+
 impl CV {
     pub fn set(mut xs: Vec<CV>) -> CV {
         xs.sort();

@@ -754,6 +754,15 @@
           "stateDepth": 2
         }
       ]
+    },
+    {
+      "path": "specs/regress/VariantConstraintOrder.tla",
+      "models": [
+        {
+          "path": "specs/regress/VariantConstraintOrder.cfg",
+          "result": "evaluation error"
+        }
+      ]
     }
   ]
 }

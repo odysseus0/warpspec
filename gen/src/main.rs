@@ -731,6 +731,28 @@ impl<'a> Gen<'a> {
     }
 }
 
+/// Whether `a`, or an operator it calls, reads a field named in `fields`, as `r.f` or
+/// `r["f"]`; `seen` holds the operators already searched
+fn reads_field(
+    defs: &HashMap<String, &Def>,
+    a: &Ast,
+    fields: &BTreeSet<String>,
+    seen: &mut HashSet<String>,
+) -> bool {
+    let here = match a {
+        Ast::Field(_, f) => fields.contains(f),
+        Ast::App(_, args) => matches!(args.as_slice(), [Ast::Str(f)] if fields.contains(f)),
+        Ast::Ident(n) | Ast::Apply(n, _) => match defs.get(n.as_str()) {
+            Some(d) if seen.insert(n.clone()) => reads_field(defs, &d.body, fields, seen),
+            _ => false,
+        },
+        _ => false,
+    };
+    here || tla_mc::compile::children(a)
+        .into_iter()
+        .any(|c| reads_field(defs, c, fields, seen))
+}
+
 fn describe(t: &Ty) -> String {
     match t {
         Ty::Int { lo, hi, lo_c, hi_c } => format!(
@@ -1022,12 +1044,22 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
         g.conjuncts(&d.body, &None, &mut con_conj).map_err(e)?;
     }
     let mut residual = Vec::new();
+    // TLC evaluates a constraint's conjuncts in order, so once one may read a field a variant
+    // record lacks, TLC's error, a later bound must not skip the successor before it does
+    let mut partial = BTreeSet::new();
+    types
+        .iter()
+        .for_each(|(_, t)| t.partial_fields(&mut partial));
+    let mut ordered = false;
     for (a, env) in &con_conj {
-        match g.bound_atom(env, a) {
-            Some((path, is_len, lo, hi))
-                if Gen::apply_bound(&mut types, &path, is_len, lo, hi, true) => {}
-            _ => residual.push((*a, env.clone())),
+        if !ordered
+            && let Some((path, is_len, lo, hi)) = g.bound_atom(env, a)
+            && Gen::apply_bound(&mut types, &path, is_len, lo, hi, true)
+        {
+            continue;
         }
+        ordered |= !partial.is_empty() && reads_field(&g.defs, a, &partial, &mut HashSet::new());
+        residual.push((*a, env.clone()));
     }
     for (a, env) in &inv_conj {
         if let Some((path, is_len, lo, hi)) = g.bound_atom(env, a) {
@@ -2091,6 +2123,28 @@ mod tests {
                 main("Perms == Permutations(P)", "TRUE"),
                 format!("{cfg}SYMMETRY Perms\n"),
                 "SYMMETRY permutes field who",
+            ),
+            // TLC: comparing a record with a Boolean is an error, which the arm for Booleans
+            // must not take as unequal
+            (
+                "varbool",
+                main("", "m # (d = {})"),
+                cfg.to_string(),
+                "which TLC stops on",
+            ),
+            // TLC: comparing a record with a typed model value is an error
+            (
+                "vartyped",
+                main("", "m # (CHOOSE p \\in P : TRUE)"),
+                cfg.replace("{p1, p2}", "{a_1, a_2}"),
+                "which TLC stops on",
+            ),
+            // TLC: tests "val" \in Nat, its error, before it reaches the names x and z
+            (
+                "varsetorder",
+                "EXTENDS Naturals\nVARIABLES m, s\nTypeOK == m \\in [a : {\"val\"}, x : Nat] \\cup [a : {\"val\"}, y : BOOLEAN]\nInit == m \\in {[a |-> \"val\", x |-> 0], [a |-> \"val\", y |-> TRUE]} /\\ s = {0}\nNext == UNCHANGED <<m, s>>\nInv == m \\notin [a : Nat, z : s]".to_string(),
+                cfg.to_string(),
+                "compared with the members of Nat",
             ),
         ];
         for (case, body, cfg, want) in cases {

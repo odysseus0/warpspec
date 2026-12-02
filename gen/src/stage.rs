@@ -10,7 +10,7 @@
 //! Every runtime piece is bound to a fresh `let vN` in the current block, so code size
 //! stays linear in the spec; LLVM removes what a block doesn't use and merges repeats
 
-use crate::cv::{CV, R, Sym, Univ, set_eq};
+use crate::cv::{CV, R, Sym, Univ, model_type, set_eq};
 use crate::ty::{Lay, Layout, Ty, clog2};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1255,6 +1255,10 @@ impl<'a> Gen<'a> {
 
     pub fn eq(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
         use V::*;
+        // before the arms for Booleans and enums, which would find any record unequal to them
+        if matches!(a, Var(..)) || matches!(b, Var(..)) {
+            return self.var_eq(cx, a, b);
+        }
         Ok(match (a, b) {
             (C(x), C(y)) => C(CV::Bool(
                 if matches!(x, CV::Sym(_)) || matches!(y, CV::Sym(_)) {
@@ -1445,13 +1449,16 @@ impl<'a> Gen<'a> {
             V::Var(..) | V::Rec(_) | V::Fun(_) | V::C(_) | V::Tup(_) | V::Seq(..) => {
                 Ok(rec_parts(v))
             }
-            _ => Err(format!("cannot compare {a:?} and {b:?}")),
+            _ => Err(format!(
+                "cannot compare {a:?} and {b:?}, which TLC stops on"
+            )),
         };
-        // TLC finds a record unequal to a model value and stops on comparing it with anything
-        // else that is not a record, such as an integer or a function on other keys, which is
-        // refused rather than raised
+        // TLC finds a record unequal to an untyped model value and stops on comparing it with
+        // anything else that is not a record, such as an integer, a typed model value or a
+        // function on other keys, which is refused rather than raised
+        let untyped = |v: &V| matches!(v, V::C(CV::Model(m)) if model_type(m).is_none());
         let (Some((sa, fa)), Some((sb, fb))) = (parts(a)?, parts(b)?) else {
-            if matches!(a, V::C(CV::Model(_))) || matches!(b, V::C(CV::Model(_))) {
+            if untyped(a) || untyped(b) {
                 return Ok(V::C(CV::Bool(false)));
             }
             return Err(format!(
@@ -1480,25 +1487,39 @@ impl<'a> Gen<'a> {
         Ok(acc)
     }
 
-    /// A variant record `x` in the record set `[n : s, ...]`: it has exactly those fields,
-    /// each in its set, the field tests guarded by the field set matching
+    /// A variant record `x` in the record set `[n : s, ...]`, tested per field set `x` may
+    /// have as TLC tests it: false for another number of fields, else field by field in
+    /// name order, false at the first name that differs or value outside its set, so a
+    /// value is tested only where every test before it held
     fn var_in_rec_set(&self, cx: &mut Cx, x: &V, fs: &[(String, V)]) -> R<V> {
         let (shape, rf) = rec_parts(x).ok_or_else(|| format!("{x:?} is not a record"))?;
-        let names = CV::set(fs.iter().map(|(n, _)| CV::Str(n.clone())).collect());
-        let same = self.eq(cx, &shape, &V::C(names))?;
-        if matches!(same, V::C(CV::Bool(false))) {
-            return Ok(same);
-        }
-        let mut acc = same.clone();
-        for (n, s) in fs {
-            let Some((_, v)) = rf.iter().find(|(m, _)| m == n) else {
-                return Ok(V::C(CV::Bool(false)));
-            };
-            let inside = match &same {
-                V::B(g) => Self::under(cx, g, true, |cx| self.mem(cx, v, s))?,
-                _ => self.mem(cx, v, s)?,
-            };
-            acc = self.and(cx, acc, inside)?;
+        let mut fs: Vec<&(String, V)> = fs.iter().collect();
+        fs.sort_by(|a, b| a.0.cmp(&b.0));
+        let shapes = match &shape {
+            V::E(u, _) => u.list.clone(),
+            V::C(c) => vec![c.clone()],
+            _ => unreachable!(),
+        };
+        let mut acc = V::C(CV::Bool(false));
+        for sh in shapes {
+            let names = sh.elems()?;
+            let mut ok = self.eq(cx, &shape, &V::C(sh.clone()))?;
+            if names.len() != fs.len() {
+                continue;
+            }
+            for (have, (n, s)) in names.iter().zip(&fs) {
+                if matches!(ok, V::C(CV::Bool(false))) || *have != CV::Str(n.clone()) {
+                    ok = V::C(CV::Bool(false));
+                    break;
+                }
+                let (_, v) = rf.iter().find(|(m, _)| m == n).ok_or("field of no shape")?;
+                let inside = match &ok {
+                    V::B(g) => Self::under(cx, g, true, |cx| self.mem(cx, v, s))?,
+                    _ => self.mem(cx, v, s)?,
+                };
+                ok = self.and(cx, ok, inside)?;
+            }
+            acc = self.or(cx, acc, ok)?;
         }
         Ok(acc)
     }
