@@ -494,10 +494,14 @@ impl<'a> Parser<'a> {
                 }
                 Tk::Kw(Kw::Recursive) => Unit::Recursive(self.recursive()?),
                 Tk::Kw(Kw::Local) if self.kind_at(1) == Tk::Kw(Kw::Instance) => {
-                    self.bump();
+                    let local = self.bump().range();
+                    let mut instance = self.instantiation()?;
+                    // SANY's `Instance` node, whose location the copied definitions and the
+                    // substitution errors take, starts at LOCAL
+                    instance.range = span(local, instance.range);
                     Unit::Instance {
                         local: true,
-                        instance: self.instantiation()?,
+                        instance,
                     }
                 }
                 Tk::Kw(Kw::Instance) => Unit::Instance {

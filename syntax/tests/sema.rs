@@ -445,6 +445,16 @@ fn dump_keeps_binding_identity_and_string_spaces() {
 }
 
 #[test]
+fn local_instance_copies_start_at_local() {
+    // SANY gives the definitions a LOCAL INSTANCE copies the location of the whole statement,
+    // LOCAL included, as its XMLExporter output for this module shows
+    let checked = check("LocalInstance");
+    let dump = checked.dump().expect("accepted");
+    let two = "(UserDefinedOpKind level=\"0\" uniquename=\"Two\" arity=\"0\" (originalOperator UserDefinedOpKind:Two@3:1) (originallyDefinedInModule ModuleNode:LocalInstance@1:1) (body (OpApplNode level=\"0\" (operator UserDefinedOpKind:+@2:3) (operands (NumeralNode level=\"0\" IntValue=\"1\") (NumeralNode level=\"0\" IntValue=\"1\")))) (params))";
+    assert!(dump.iter().any(|line| line == two), "{dump:#?}");
+}
+
+#[test]
 fn duplicate_definition_warns_like_sany() {
     let checked = check("Redefined");
     let warnings: Vec<String> = checked

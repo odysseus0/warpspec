@@ -134,7 +134,7 @@ pub struct Instance {
     pub module: Ident,
     /// The explicit substitutions, in order
     pub substs: Vec<Subst>,
-    /// From INSTANCE through the last substitution
+    /// From INSTANCE, or the LOCAL before a top-level one, through the last substitution
     pub range: Range,
 }
 
