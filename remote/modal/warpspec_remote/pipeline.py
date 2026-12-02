@@ -360,6 +360,8 @@ class Completed:
     stderr: str
     timed_out: bool
     elapsed_ms: int
+    # stderr is only its last `max_output` bytes
+    stderr_cut: bool = False
 
     @property
     def text(self) -> str:
@@ -393,7 +395,8 @@ def run_bounded(
     def cut(b: bytes) -> str:
         return b[-max_output:].decode(errors="replace")
 
-    return Completed(p.returncode, cut(out), cut(err), timed_out, int((time.monotonic() - start) * 1000))
+    elapsed_ms = int((time.monotonic() - start) * 1000)
+    return Completed(p.returncode, cut(out), cut(err), timed_out, elapsed_ms, len(err) > max_output)
 
 
 # ---- what callers see of a subprocess's output ----
@@ -474,12 +477,19 @@ def _fit_note(note: str) -> str:
     return note[:half] + "..." + note[-(MAX_NOTE_CHARS - 3 - half) :]
 
 
-def generator_notes(stderr: str) -> tuple[str, ...]:
+# what stands in for notes lost when the generator's stderr was cut, read as an unchecked ASSUME so
+# a pass still warns that the result may rest on one
+NOTES_CUT = "ASSUME entries: some may be not checked; the generator's notes were too long to read in full"
+
+
+def generator_notes(stderr: str, cut: bool = False) -> tuple[str, ...]:
     """The generator's `note:` lines, scrubbed of server paths and within a response's bounds.
     What a report must not lose comes first: the PROPERTY entries left unchecked, then the ASSUMEs
     the generator could not evaluate. When there are more notes than a response carries, the last
     one counts what was left out, and is itself an unchecked ASSUME when an ASSUME was among them"""
     found = [_fit_note(n) for n in (scrub(n, 1 << 20) for n in _NOTE.findall(_ANSI.sub("", stderr))) if n]
+    if cut:
+        found.append(NOTES_CUT)
     notes = sorted(found, key=lambda n: 0 if n.startswith("SAFETY ONLY") else 1 if _unchecked_assume(n) else 2)
     if len(notes) <= MAX_NOTES:
         return tuple(notes)
@@ -616,7 +626,7 @@ def compile_model(
         return refuse("unsupported", f"the host build ran past {limits.host_timeout_s:.0f} s")
     if h.returncode != 0:
         return refuse("error", "the host build failed: " + scrub(h.text, limits.max_error_chars))
-    return Built(layout.host_bin.read_bytes(), ms(), generator_notes(g.stderr))
+    return Built(layout.host_bin.read_bytes(), ms(), generator_notes(g.stderr, g.stderr_cut))
 
 
 # ---- the GPU run ----

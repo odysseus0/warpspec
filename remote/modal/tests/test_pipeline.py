@@ -343,6 +343,12 @@ def test_compile_keeps_the_generators_notes_scrubbed(layout):
     )
 
 
+def test_compile_warns_when_the_generators_notes_were_cut(layout):
+    cut = Completed(0, "", "...9999}\nnote: PROPERTY P checked as an invariant\n", False, 5, stderr_cut=True)
+    out = compile_model(req(), layout, base_env={}, run=FakeToolchain(layout, gen=cut))
+    assert isinstance(out, Built) and out.notes == (pipeline.NOTES_CUT, "PROPERTY P checked as an invariant")
+
+
 def test_generator_notes_never_lose_what_was_left_unchecked():
     skipped = "SAFETY ONLY: PROPERTY " + ", ".join(f"Prop{i}" for i in range(300)) + " not checked (--skip-liveness)"
     assumes = [f"ASSUME A{i} at Spec.tla not checked" for i in range(70)]
@@ -373,6 +379,24 @@ def test_generator_notes_never_lose_what_was_left_unchecked():
         == "ASSUME entries: 8 more not checked, and 1 other notes, not listed (a response carries at most 64 notes)"
     )
     assert pipeline.generator_notes("note: a\nnote: b\n") == ("a", "b")
+    # a note can be cut off the front of the generator's stderr, so a cut stderr warns instead
+    assert pipeline.generator_notes("1, 2, 3}\nnote: b\n", cut=True) == (pipeline.NOTES_CUT, "b")
+
+
+def test_run_bounded_says_when_it_cut_stderr(tmp_path):
+    def run(n):
+        return run_bounded(
+            [sys.executable, "-c", f"import sys; sys.stderr.write('x' * {n})"],
+            cwd=tmp_path,
+            env={},
+            timeout_s=10,
+            limits=Rlimits(),
+            max_output=100,
+        )
+
+    assert not run(100).stderr_cut
+    cut = run(101)
+    assert cut.stderr_cut and cut.stderr == "x" * 100
 
 
 def test_untrusted_results_are_parsed_back_from_plain_data():
