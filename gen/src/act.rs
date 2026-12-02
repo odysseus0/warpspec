@@ -106,38 +106,49 @@ impl<'a> Gen<'a> {
     }
 
     /// The variable an assignment target names: `x'` in Next, `x` in Init, also through an
-    /// operator parameter that was passed one
-    fn target(&self, br: &Cx, env: &Env<'a>, lhs: &Ast) -> Option<String> {
+    /// operator parameter that was passed one, and through the substitution of a variable of a
+    /// parameterized instance
+    fn target(&self, br: &Cx, env: &Env<'a>, lhs: &'a Ast) -> Option<String> {
+        self.target_at(br, env, lhs, false)
+    }
+
+    /// `target` for `lhs`, which sits under a prime when `primed`
+    fn target_at(&self, br: &Cx, env: &Env<'a>, lhs: &'a Ast, primed: bool) -> Option<String> {
         match lhs {
-            Ast::Prime(x) if !br.init => match &**x {
-                Ast::Ident(v) if self.is_var(v) && lookup(env, v).is_none() => Some(v.clone()),
-                Ast::Ident(v)
-                    if br.fresh && self.abstract_vars.contains(v) && lookup(env, v).is_none() =>
-                {
-                    Some(v.clone())
-                }
-                // q' for a parameter q passed a variable
-                Ast::Ident(n) => match lookup(env, n) {
-                    Some(Bind::Lazy(a @ Ast::Ident(_), e2)) => {
-                        let e2 = e2.clone();
-                        self.target(br, &e2, &Ast::Prime(Box::new((*a).clone())))
-                    }
-                    Some(_) => None,
-                    None => self
-                        .alias(n)
-                        .and_then(|a| self.target(br, &None, &Ast::Prime(Box::new(a.clone())))),
-                },
-                _ => None,
-            },
+            Ast::Prime(x) if !br.init && !primed => self.target_at(br, env, x, true),
+            Ast::Ident(v) if primed && self.is_var(v) && lookup(env, v).is_none() => {
+                Some(v.clone())
+            }
+            Ast::Ident(v)
+                if primed
+                    && br.fresh
+                    && self.abstract_vars.contains(v)
+                    && lookup(env, v).is_none() =>
+            {
+                Some(v.clone())
+            }
             Ast::Ident(n) => match lookup(env, n) {
-                Some(Bind::Lazy(a, e2)) => {
+                // q' for a parameter q passed a variable
+                Some(Bind::Lazy(a, e2))
+                    if !primed || matches!(a, Ast::Ident(_) | Ast::Apply(..)) =>
+                {
                     let e2 = e2.clone();
-                    self.target(br, &e2, a)
+                    self.target_at(br, &e2, a, primed)
                 }
                 Some(_) => None,
-                None if br.init && self.is_var(n) => Some(n.clone()),
-                None => self.alias(n).and_then(|a| self.target(br, &None, a)),
+                None if !primed && br.init && self.is_var(n) => Some(n.clone()),
+                None => self
+                    .alias(n)
+                    .and_then(|a| self.target_at(br, &None, a, primed)),
             },
+            // `P!__sub_v(k)` for `P(k) == INSTANCE M WITH v <- e`: the variable e names with the
+            // instance's arguments; under ENABLED such a v is refused when primed (`Cx::fresh`)
+            Ast::Apply(n, args)
+                if !br.fresh && self.abstract_vars.contains(n) && lookup(env, n).is_none() =>
+            {
+                let (body, e) = self.user_call(env, n, args).ok()??;
+                self.target_at(br, &e, body, primed)
+            }
             _ => None,
         }
     }

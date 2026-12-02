@@ -718,6 +718,50 @@
           "stateDepth": 4
         }
       ]
+    },
+    {
+      "path": "specs/regress/ParamStateInst.tla",
+      "models": [
+        {
+          "path": "specs/regress/ParamStateInst.cfg",
+          "result": "success",
+          "distinctStates": 648,
+          "totalStates": 2224,
+          "stateDepth": 17
+        },
+        {
+          "path": "specs/regress/ParamStateTrace.cfg",
+          "result": "safety failure: NotBothFull"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/ScopedValue.tla",
+      "models": [
+        {
+          "path": "specs/regress/ScopedValue.cfg",
+          "result": "success",
+          "distinctStates": 11,
+          "totalStates": 14,
+          "stateDepth": 8
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/ParamStateLive.tla",
+      "models": [
+        {
+          "path": "specs/regress/ParamStateLive.cfg",
+          "result": "success",
+          "distinctStates": 9,
+          "totalStates": 17,
+          "stateDepth": 7
+        },
+        {
+          "path": "specs/regress/ParamStateLiveBack.cfg",
+          "result": "liveness failure: Back"
+        }
+      ]
     }
   ]
 }

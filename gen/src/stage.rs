@@ -387,7 +387,8 @@ pub struct Gen<'a> {
     pub vars: Vec<String>,
     pub consts: HashMap<String, CV>,
     pub subst: HashMap<String, String>,
-    /// The definitions `I!__sub_x` INSTANCE adds for each substituted variable x of a module
+    /// The definitions `I!__sub_x` INSTANCE adds for each substituted variable x of a module,
+    /// which take a parameterized instance's parameters when x's substitution reads them
     pub abstract_vars: HashSet<String>,
     /// The definitions INSTANCE expansion produced
     pub inst_defs: HashSet<String>,
@@ -4337,6 +4338,13 @@ impl<'a> Gen<'a> {
     }
 
     fn apply_op(&self, cx: &mut Cx, env: &Env<'a>, n: &str, args: &'a [Ast]) -> R<V> {
+        // TLC primes a substituted variable under an instance's ENABLED as a variable of its
+        // own, which for a parameterized instance's `P!__sub_v(k)` is not modeled
+        if cx.fresh && cx.primed && self.abstract_vars.contains(n) && lookup(env, n).is_none() {
+            return Err(format!(
+                "{n}' under ENABLED of a parameterized instance is not supported"
+            ));
+        }
         if let Some(op) = self.op_named(env, n)
             && let Bind::Op(ps, ar, body, _) = &op
         {
@@ -6574,6 +6582,16 @@ impl<'a> Gen<'a> {
             Ast::Tuple(xs) => xs
                 .iter()
                 .for_each(|x| self.unchanged_parts(env, x, fresh, vars, exprs)),
+            // `P!__sub_v(k)`, a variable of a parameterized instance: what its substitution
+            // names with the instance's arguments
+            Ast::Apply(n, args)
+                if !fresh && self.abstract_vars.contains(n) && lookup(env, n).is_none() =>
+            {
+                match self.user_call(env, n, args) {
+                    Ok(Some((body, e))) => self.unchanged_parts(&e, body, fresh, vars, exprs),
+                    _ => exprs.push((x, env.clone())),
+                }
+            }
             _ => exprs.push((x, env.clone())),
         }
     }

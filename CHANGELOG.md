@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Support parameterized instances of modules with variables, such as `C(c) == INSTANCE Chan WITH ch <- c` used as `C(a)!Send /\ C(b)!Idle`. Primed substituted variables are assigned through the instance's arguments as TLC assigns them, and `UNCHANGED` keeps them. A parameter may now be a name the instantiated module does not declare. Fairness stated inside such a module over a substitution that reads a parameter is refused
+- Support the cfg's `X = [M]v`, which gives module M's definition X the value v wherever M is extended or instantiated (MCNano's `NoHash = [Nano]NoHashVal`). The generator used to read it as a plain `X = v`, which replaced every definition named X and left a named instance's `I!X` in place
 - Fix spec strings that spell a trace-template placeholder (`@UNIVS@`, `@ARMS@`, `@BUILD@`) being expanded inside a generated string literal, which broke the build or could splice spec text into code; all spec-derived text in generated Rust now goes through one escaping module
 - `--int-bits` accepts only 1 to 32 (TLC's integers are 32-bit) in both `warpspec` (which took up to 63) and `tla-gpu-gen` (which had no limit, so 64 or more wrapped the integer bounds computed from it)
 - Add `warpspec check --frontier N` to size the GPU frontier buffers (states per buffer, `2^24` by default; it also sizes the candidate buffer under `--compact`). A full frontier or candidate buffer now stops as a capacity error with a hint to raise it

@@ -12,6 +12,7 @@
 
 mod act;
 mod bundled;
+mod cfg;
 mod cv;
 mod emit;
 mod liveness;
@@ -792,10 +793,26 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
         bail!("{a} uses | and {b} uses \\ominus or (-), which | is read as");
     }
     let cfg_src = std::fs::read_to_string(&args.cfg)?;
-    let cfg =
-        parser::parse_cfg(lexer::lex(&cfg_src).map_err(|e| eyre!(e))?).map_err(|e| eyre!(e))?;
+    let cfg::Cfg {
+        base: cfg,
+        scoped_values,
+    } = cfg::parse(&cfg_src).map_err(|e| eyre!(e))?;
     for (m, x, y) in &cfg.scoped_substitutions {
         scope_subst(&mut modules, m, x, y)?;
+    }
+    for s in &scoped_values {
+        if cfg
+            .scoped_substitutions
+            .iter()
+            .any(|(m, x, _)| *m == s.module && *x == s.name)
+        {
+            bail!(
+                "the cfg gives {}'s {} both a value and a substitution",
+                s.module,
+                s.name
+            );
+        }
+        cfg::scope_value(&mut modules, s).map_err(|e| eyre!(e))?;
     }
     if cfg.view.is_some() {
         // TLC keeps the first state it reaches with each view, so which state stands for a
@@ -817,6 +834,7 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
         .scoped_substitutions
         .iter()
         .map(|(m, _, _)| m.as_str())
+        .chain(scoped_values.iter().map(|s| s.module.as_str()))
         .collect();
     let natives = bundled::natives(&modules, &uses.builtin_text, &substituted, &scoped);
     let mut g = Gen {
@@ -827,6 +845,11 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
             .constants
             .iter()
             .map(|(n, v)| (n.clone(), cfg_cv(v)))
+            .chain(
+                scoped_values
+                    .iter()
+                    .map(|s| (cfg::value_name(&s.module, &s.name), cfg_cv(&s.value))),
+            )
             .collect(),
         subst: cfg.substitutions.iter().cloned().collect(),
         abstract_vars: std::mem::take(&mut uses.abstract_vars),
@@ -1988,6 +2011,100 @@ mod tests {
                 )],
                 behavior,
                 "may not be a set",
+            ),
+        ];
+        for (case, files, cfg, want) in cases {
+            let err = compile_main(case, files, cfg)
+                .err()
+                .unwrap_or_else(|| panic!("{case} must be refused"));
+            assert!(format!("{err:?}").contains(want), "{case}: {err:?}");
+        }
+    }
+
+    /// Stateful parameterized instances and `X = [M]v` cfg values the generator cannot model
+    /// as TLC does are refused, never checked some other way
+    #[test]
+    fn stateful_instances_and_scoped_values_it_cannot_model_are_refused() {
+        let behavior = "INIT Init\nNEXT Next\n";
+        let c = (
+            "C",
+            "EXTENDS Naturals\nVARIABLE ctr\nInit == ctr = 0\nInc == ctr < 2 /\\ ctr' = ctr + 1\nFair == WF_ctr(Inc)",
+        );
+        let cases: &[Case] = &[
+            // the parameter would stand for C's variable, which ENABLED primes as C's own
+            (
+                "paramvar",
+                &[
+                    (
+                        "Main",
+                        "VARIABLE x\nP(ctr) == INSTANCE C\nInit == x = 0\nNext == P(x)!Inc",
+                    ),
+                    c,
+                ],
+                behavior,
+                "P/1!Inc",
+            ),
+            // a variable stands for a state function, never x'
+            (
+                "primedsub",
+                &[
+                    (
+                        "Main",
+                        "VARIABLE x\nP(k) == INSTANCE C WITH ctr <- x'\nInit == x = 0\nNext == P(1)!Inc",
+                    ),
+                    c,
+                ],
+                behavior,
+                "P/1!Inc",
+            ),
+            // TLC primes ctr under C's ENABLED as a variable of its own
+            (
+                "enabled",
+                &[
+                    (
+                        "Main",
+                        "EXTENDS Naturals\nVARIABLE x\nP(k) == INSTANCE C WITH ctr <- k\nInit == x = 0\nNext == P(x)!Inc\nSpec == Init /\\ [][Next]_x\nLive == P(x)!Fair",
+                    ),
+                    c,
+                ],
+                "SPECIFICATION Spec\nPROPERTY Live\n",
+                "under ENABLED of a parameterized instance is not supported",
+            ),
+            (
+                "nodef",
+                &[
+                    (
+                        "Main",
+                        "VARIABLE x\nI == INSTANCE N\nInit == x = I!Get\nNext == UNCHANGED x",
+                    ),
+                    ("N", "Get == 1"),
+                ],
+                "CONSTANT Nope = [N]v\nINIT Init\nNEXT Next\n",
+                "no loaded module N defines Nope",
+            ),
+            (
+                "args",
+                &[
+                    (
+                        "Main",
+                        "VARIABLE x\nI == INSTANCE N\nInit == x = I!Get(1)\nNext == UNCHANGED x",
+                    ),
+                    ("N", "Get(a) == a"),
+                ],
+                "CONSTANT Get = [N]v\nINIT Init\nNEXT Next\n",
+                "I!Get takes arguments",
+            ),
+            (
+                "both",
+                &[
+                    (
+                        "Main",
+                        "VARIABLE x\nOne == 1\nI == INSTANCE N\nInit == x = I!Get\nNext == UNCHANGED x",
+                    ),
+                    ("N", "Get == 2"),
+                ],
+                "CONSTANT Get = [N]v\nGet <-[N] One\nINIT Init\nNEXT Next\n",
+                "both a value and a substitution",
             ),
         ];
         for (case, files, cfg, want) in cases {
