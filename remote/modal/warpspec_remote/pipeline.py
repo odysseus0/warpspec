@@ -1,8 +1,8 @@
 """The build and run pipeline behind POST /v1/check, kept free of Modal so it can be tested locally
 
 A check generates Rust from the spec (tla-gpu-gen), builds it to PTX with cuda-oxide
-(scripts/build-ptx.sh) and into a host binary (host/, features gpu and sweep), then runs that
-binary on a GPU. The image bakes a kernel crate and a host whose only model is `user`, read from a
+(`xtask build ptx`, from an xtask binary the image builds) and into a host binary (host/, features
+gpu and sweep), then runs that binary on a GPU. The image bakes a kernel crate and a host whose only model is `user`, read from a
 fixed path (`Layout.model`), so a build only recompiles the two crates that include it. Every
 subprocess gets an allow-listed environment, its own process group, resource limits and a wall
 clock, and anything it prints is scrubbed of server paths before it reaches the caller"""
@@ -45,7 +45,8 @@ class Limits:
     ptx_timeout_s: float = 90
     host_timeout_s: float = 90
     gpu_timeout_s: float = 60
-    # cuda-oxide takes tens of minutes on generated models over about 1 MB (scripts/gpu_verify.py)
+    # cuda-oxide takes tens of minutes on generated models over about 1 MB, which
+    # `cargo xtask verify gpu-build` skips too
     max_model_bytes: int = 1_000_000
     gen_memory_bytes: int = 4 << 30
     gen_file_bytes: int = 32 << 20
@@ -87,6 +88,14 @@ class Layout:
     @property
     def gen_bin(self) -> Path:
         return self.root / "bin/tla-gpu-gen"
+
+    @property
+    def xtask_bin(self) -> Path:
+        return self.root / "bin/xtask"
+
+    @property
+    def xtask_target(self) -> Path:
+        return self.root / "target/xtask"
 
     @property
     def gen_target(self) -> Path:
@@ -187,8 +196,9 @@ def gen_command(layout: Layout, req: CheckRequest) -> list[str]:
 
 
 def ptx_command(layout: Layout, arch: str = ARCH) -> list[str]:
-    """scripts/build-ptx.sh, the same build the repository's own GPU runs use"""
-    return ["bash", str(layout.src / "scripts/build-ptx.sh"), arch]
+    """`cargo xtask build ptx`, the same build the repository's own GPU runs use, from the
+    prebuilt xtask binary so a check compiles nothing but the kernels"""
+    return [str(layout.xtask_bin), "--root", str(layout.src), "build", "ptx", arch]
 
 
 def host_command() -> list[str]:
@@ -197,12 +207,15 @@ def host_command() -> list[str]:
 
 
 def gpu_command(binary: Path, opts: Options) -> list[str]:
-    """One GPU search of the `user` model"""
+    """One GPU search of the `user` model. Protocol version 1 sends no counterexample, so the
+    host skips its trace search, which would add an unbounded CPU pass to billed GPU time"""
     slots = opts.slots if opts.slots is not None else DEFAULT_SLOTS
     cmd = [str(binary), "gen-gpu-bfs", "--model", MODEL_NAME, "--slots", str(slots), "--frontier", str(FRONTIER)]
     if opts.compact_buckets is not None:
         cmd += ["--compact", str(opts.compact_buckets)]
-    return cmd
+    if opts.skip_liveness:
+        cmd.append("--skip-liveness")
+    return cmd + ["--no-trace"]
 
 
 # the only variables a subprocess inherits; secrets such as the Modal auth token never pass
@@ -337,18 +350,38 @@ def _signal_name(code: int) -> str:
 # starts with `//` is never code (it is a comment, doc text, or data inside a string or block
 # comment), so those lines are skipped: generated layout tables name spec variables such as
 # `alloc`. Lines end only at `\n` in Rust, and only spaces and tabs count as indentation here, so
-# any disagreement with rustc about where a line starts means more scanning, not less
+# any disagreement with rustc about where a line starts means more scanning, not less.
+# Generated models open inline `trace` and `live` modules that name their parent's items through
+# `super::` and format with `core::fmt`, so those exact forms pass: an inline module loads no
+# file, a single `super::` reaches only the model or the host module that includes it, and
+# `core::fmt` has no OS access. Climbing further (`super::super`) or loading a module from a
+# file (`mod x;`) is still refused
 _FORBIDDEN = re.compile(
     r"\b(?:include|include_str|include_bytes|env|option_env|asm|global_asm|naked_asm|concat_idents)\s*!"
-    r"|\b(?:std|core|alloc|crate|super|extern|mod|macro_rules|proc_macro)\b"
+    r"|\b(?:std|core|alloc|crate|extern|mod|macro_rules|proc_macro)\b"
+    r"|\bsuper\s*::\s*super\b"
     r"|#\s*!?\s*\[\s*(?:path|link|link_name|link_section|export_name|no_mangle|used|naked|unsafe)\b"
 )
 _INNER_ATTR = re.compile(r"#\s*!\s*\[(?!allow\()")
+# whole lines the generator emits that would otherwise match `_FORBIDDEN`
+_EMITTED = re.compile(r"[ \t]*(?:pub mod (?:trace|live) \{|use core::fmt::\{self, Write\};)[ \t]*")
+
+
+# the generator writes `pub const ON: bool = true;` in the model's `live` module when the cfg has
+# PROPERTY entries it checks; the GPU driver checks safety only and refuses such a model
+_LIVE_ON = re.compile(r"^[ \t]*pub const ON: bool = true;", re.MULTILINE)
+
+
+def checks_properties(src: str) -> bool:
+    """Whether a generated model carries PROPERTY checks, which only the CPU driver runs"""
+    return _LIVE_ON.search(src) is not None
 
 
 def forbidden_constructs(src: str) -> list[str]:
     """The constructs in a generated model that the remote service refuses to compile, deduplicated"""
-    code = "\n".join(line for line in src.split("\n") if not line.lstrip(" \t").startswith("//"))
+    code = "\n".join(
+        line for line in src.split("\n") if not line.lstrip(" \t").startswith("//") and not _EMITTED.fullmatch(line)
+    )
     hits = [m.group(0) for m in _FORBIDDEN.finditer(code)] + [m.group(0) for m in _INNER_ATTR.finditer(code)]
     return list(dict.fromkeys(re.sub(r"\s+", "", h) for h in hits))
 
@@ -417,7 +450,15 @@ def compile_model(
             f"the generated model is {size} bytes; the remote service builds at most {limits.max_model_bytes}",
             cacheable=True,
         )
-    bad = forbidden_constructs(layout.model.read_text(errors="replace"))
+    src = layout.model.read_text(errors="replace")
+    if checks_properties(src):
+        return refuse(
+            "unsupported",
+            "the config lists PROPERTY entries, which the remote GPU does not check; "
+            "rerun with --skip-liveness to check safety only, or check locally with --cpu",
+            cacheable=True,
+        )
+    bad = forbidden_constructs(src)
     if bad:
         return refuse(
             "unsupported",
@@ -739,8 +780,8 @@ def bake(layout: Layout = Layout(), seed_model: str = "ewd998_n3", base_env: Map
         subprocess.run(list(cmd), cwd=cwd, env=dict(env), check=True)
 
     must(
-        ["cargo", "build", "--release", "--locked"],
-        layout.src / "gen",
+        ["cargo", "build", "--release", "--locked", "-p", "tla-gpu-gen"],
+        layout.src,
         {**base_env, "CARGO_TARGET_DIR": str(layout.gen_target)},
     )
     shutil.copy2(layout.gen_target / "release/tla-gpu-gen", layout.gen_bin)

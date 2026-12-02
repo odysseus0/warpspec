@@ -47,7 +47,7 @@ SYNC_WAIT_S = 110
 PYDANTIC = "pydantic==2.14.4"
 FASTAPI = "fastapi[standard]==0.165.0"
 # what makes a build differ, so a deploy never reuses another deploy's cache entries
-VERSION_PATHS = ["gen", "host", "kernels", "model", "scripts", "remote/modal"]
+VERSION_PATHS = ["Cargo.toml", "Cargo.lock", "gen", "host", "kernels", "model", "xtask", "remote/modal"]
 
 
 def _deploy_version() -> str:
@@ -76,8 +76,9 @@ SRC = str(LAYOUT.src)
 PATH = "/root/.cargo/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 IGNORE = ["target", "**/target", "**/__pycache__"]
 
-# the toolchains of scripts/env.sh: CUDA 12.8, LLVM 21, Rust 1.99.1 for cuda-oxide at the pinned
-# NVIDIA/cuda-rust revision (scripts/install-oxide.sh), and stable Rust for the generator and host
+# the toolchains `cargo xtask build env` describes: CUDA 12.8, LLVM 21, Rust 1.99.1 for cuda-oxide
+# at the pinned NVIDIA/cuda-rust revision (`xtask build install-oxide`), and stable Rust for the
+# generator, the host and xtask itself
 build_image = (
     modal.Image.from_registry("nvidia/cuda:12.8.1-devel-ubuntu24.04", add_python="3.12")
     .env(
@@ -107,8 +108,17 @@ build_image = (
         "rustup toolchain install 1.99.1 --profile minimal --component rust-src,rustc-dev,llvm-tools",
     )
     .pip_install(PYDANTIC)
-    .add_local_dir(REPO / "scripts", f"{SRC}/scripts", copy=True)
-    .run_commands(f"bash {SRC}/scripts/install-oxide.sh")
+    .add_local_dir(REPO / "xtask", f"{SRC}/xtask", copy=True, ignore=IGNORE)
+    .run_commands(
+        f"cargo build --release --locked --manifest-path {SRC}/xtask/Cargo.toml --target-dir {LAYOUT.xtask_target}",
+        f"mkdir -p {LAYOUT.xtask_bin.parent} && cp {LAYOUT.xtask_target}/release/xtask {LAYOUT.xtask_bin}",
+        f"{LAYOUT.xtask_bin} --root {SRC} build install-oxide",
+    )
+    # the generator is a member of the root workspace, so its manifest and every member come along
+    .add_local_file(REPO / "Cargo.toml", f"{SRC}/Cargo.toml", copy=True)
+    .add_local_file(REPO / "Cargo.lock", f"{SRC}/Cargo.lock", copy=True)
+    .add_local_dir(REPO / "cli", f"{SRC}/cli", copy=True, ignore=IGNORE)
+    .add_local_dir(REPO / "remote/client", f"{SRC}/remote/client", copy=True, ignore=IGNORE)
     .add_local_dir(REPO / "gen", f"{SRC}/gen", copy=True, ignore=IGNORE)
     .add_local_dir(REPO / "host", f"{SRC}/host", copy=True, ignore=IGNORE)
     .add_local_dir(REPO / "kernels", f"{SRC}/kernels", copy=True, ignore=IGNORE)

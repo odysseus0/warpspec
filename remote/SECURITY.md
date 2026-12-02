@@ -57,14 +57,17 @@ machine (`::std::process::Command`, `asm!`). The other comment writers have the 
 What `remote/` does now:
 
 - `warpspec_remote.pipeline.forbidden_constructs` refuses any generated model that names
-  `include*!`, `env!`, `option_env!`, `asm!`, `std`, `core`, `alloc`, `crate`, `super`, `extern`,
-  `mod`, `macro_rules`, `proc_macro`, the attributes `path`, `link*`, `export_name`, `no_mangle`,
-  `used`, `naked` or `unsafe`, or any inner attribute other than `#![allow(...)]`. It skips lines
-  that start with `//`: injected text must begin a line of its own to leave a comment, and a line
-  that starts with `//` is never code, while generated layout tables name spec variables such as
-  `alloc`. Generated models use none of these constructs outside comments: the 24 committed models
-  in `model/gen/` pass, as do all 183 models the generator produces from the regression fixtures
-  and the Examples corpus's exhaustive-search configs (44 more configs fail to generate). The
+  `include*!`, `env!`, `option_env!`, `asm!`, `std`, `core`, `alloc`, `crate`, `super::super`,
+  `extern`, `mod`, `macro_rules`, `proc_macro`, the attributes `path`, `link*`, `export_name`,
+  `no_mangle`, `used`, `naked` or `unsafe`, or any inner attribute other than `#![allow(...)]`. It
+  skips lines that start with `//`: injected text must begin a line of its own to leave a comment,
+  and a line that starts with `//` is never code, while generated layout tables name spec variables
+  such as `alloc`. It also skips the exact lines the generator emits for its inline `trace` and
+  `live` modules (`pub mod trace {`, `pub mod live {`, `use core::fmt::{self, Write};`), whose
+  single-level `super::` paths reach only the model and the host module that includes it.
+  Generated models use none of the refused constructs outside comments: every committed model in
+  `model/gen/` passes (`tests/test_pipeline.py`). The count of 183 corpus and fixture models was
+  measured at `9742971`, before the generator emitted those modules, and has not been re-run. The
   PoC above, run through the real generator, is refused before any compiler starts.
 - The functions that touch user input (`build_model`, `run_l40s`, `run_h100`) have no secret, no
   Volume, no network (`block_network`), no Modal API access (`restrict_modal_access`), and each

@@ -136,7 +136,7 @@ def test_commands_are_assembled_from_parsed_options():
         "8",
     ]
     assert pipeline.gen_command(lay, req())[-2:] == ["--int-bits", "5"]
-    assert pipeline.ptx_command(lay) == ["bash", "/w/src/scripts/build-ptx.sh", "sm_89"]
+    assert pipeline.ptx_command(lay) == ["/w/bin/xtask", "--root", "/w/src", "build", "ptx", "sm_89"]
     assert pipeline.host_command() == ["cargo", "build", "--release", "--offline", "--features", "gpu,sweep"]
     exe = pathlib.Path("/t/host")
     assert gpu_command(exe, Options()) == [
@@ -148,12 +148,15 @@ def test_commands_are_assembled_from_parsed_options():
         str(1 << 27),
         "--frontier",
         str(1 << 25),
+        "--no-trace",
     ]
-    assert gpu_command(exe, Options(slots=1 << 20, compact_buckets=1 << 12))[-4:] == [
+    assert gpu_command(exe, Options(slots=1 << 20, compact_buckets=1 << 12, skip_liveness=True))[-6:] == [
         "--frontier",
         str(1 << 25),
         "--compact",
         "4096",
+        "--skip-liveness",
+        "--no-trace",
     ]
 
 
@@ -290,7 +293,7 @@ class FakeToolchain:
         self.calls: list[tuple[str, list[str], dict]] = []
 
     def __call__(self, cmd, *, cwd, env, timeout_s, limits, max_output):
-        step = "gen" if cmd[0].endswith("tla-gpu-gen") else "ptx" if cmd[0] == "bash" else "host"
+        step = "gen" if cmd[0].endswith("tla-gpu-gen") else "ptx" if cmd[0].endswith("xtask") else "host"
         self.calls.append((step, list(cmd), dict(env)))
         r = self.results.get(step, done())
         if r.returncode == 0 and not r.timed_out:
@@ -364,6 +367,11 @@ def test_forbidden_constructs_catch_injection_and_spare_real_models():
     assert pipeline.forbidden_constructs(injected) == ["include_str!"]
     sneaky = '#![no_implicit_prelude]\nfn f() { ::std::process::exit(1) }\n#[path = "/etc"] mod m;\nenv !("X")'
     assert pipeline.forbidden_constructs(sneaky) == ["std", "#[path", "mod", "env!", "#!["]
+    # the generator's inline modules pass; anything near them that climbs or loads a file doesn't
+    emitted = "pub mod trace {\n    use super::{State, W};\n    use core::fmt::{self, Write};\n}\n"
+    assert pipeline.forbidden_constructs(emitted) == []
+    climbing = "pub mod live {\n    use super::super::Instant;\n    mod m;\n    use core::ptr;\n}\n"
+    assert pipeline.forbidden_constructs(climbing) == ["super::super", "mod", "core"]
     # comment lines may name anything, and a form feed doesn't end a rust line comment; code before
     # a trailing comment, and a line indented with anything but spaces and tabs, is still scanned
     table = "//! - alloc: [3 keys -> subset of 2 values]\n    // std::env\nfn f() {}\n"
@@ -387,6 +395,30 @@ def test_compile_refuses_an_injected_model(layout):
     tc = Injecting(layout)
     out = compile_model(req(), layout, base_env={}, run=tc)
     assert isinstance(out, Refused) and out.status == "unsupported" and "include_bytes!" in out.error
+    assert [c[0] for c in tc.calls] == ["gen"]
+
+
+def test_checks_properties_reads_the_generated_live_flag():
+    assert pipeline.checks_properties("pub mod live {\n    pub const ON: bool = true;\n}\n")
+    assert not pipeline.checks_properties("pub mod live {\n    pub const ON: bool = false;\n}\n")
+    # an injected comment line can only make the service refuse more
+    assert not pipeline.checks_properties("//! pub const ON: bool = true;\n")
+    models = sorted((REPO / "model/gen").glob("*.rs"))
+    assert models and not any(pipeline.checks_properties(m.read_text()) for m in models)
+
+
+def test_compile_refuses_a_model_with_properties_before_building(layout):
+    class Live(FakeToolchain):
+        def __call__(self, cmd, **kw):
+            r = super().__call__(cmd, **kw)
+            if self.calls[-1][0] == "gen":
+                self.layout.model.write_text("pub mod live {\n    pub const ON: bool = true;\n}\n")
+            return r
+
+    tc = Live(layout)
+    out = compile_model(req(), layout, base_env={}, run=tc)
+    assert isinstance(out, Refused) and (out.status, out.cacheable) == ("unsupported", True)
+    assert "--skip-liveness" in out.error
     assert [c[0] for c in tc.calls] == ["gen"]
 
 
