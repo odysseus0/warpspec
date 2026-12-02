@@ -1,6 +1,30 @@
 {
   "modules": [
     {
+      "path": "specs/regress/ChooseOrder.tla",
+      "models": [
+        {
+          "path": "specs/regress/ChooseOrder.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/ChooseOrderVar.tla",
+      "models": [
+        {
+          "path": "specs/regress/ChooseOrderVar.cfg",
+          "result": "success",
+          "distinctStates": 216,
+          "totalStates": 494,
+          "stateDepth": 6
+        }
+      ]
+    },
+    {
       "path": "specs/regress/SelArm.tla",
       "models": [
         {

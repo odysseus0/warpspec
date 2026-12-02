@@ -1,13 +1,22 @@
 //! Constant TLA+ values, known when the model is generated
 //!
-//! Sets are kept sorted and deduplicated, records sorted by field name, and a function
-//! whose domain is 1..n is stored as a tuple, so derived equality is TLA+ equality.
+//! Sets are kept sorted and deduplicated, records sorted by field name, a function whose
+//! domain is 1..n is stored as a tuple, and one whose domain is a nonempty set of strings
+//! as a record, so derived equality is TLA+ equality as TLC decides it.
 //! Infinite or large sets that are only ever tested for membership stay symbolic
+//!
+//! Values are ordered as TLC orders them, which decides `CHOOSE` and the order sets are
+//! listed and ranged over: tuples, records, functions and sets by size first, then
+//! element by element (a record's names before its values, a function's domain before
+//! its values), and a tuple against a function as two functions. Strings and record
+//! names stay in lexicographic order where TLC uses the order it first saw them in, and
+//! values of different kinds keep a fixed order of kinds
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CV {
     Bool(bool),
     Int(i64),
@@ -52,6 +61,21 @@ pub fn eval_error(m: String) -> String {
 }
 
 impl CV {
+    /// The rank of a value's kind, which orders values of different kinds; tuples and
+    /// functions share one, since TLC compares them as functions
+    fn kind(&self) -> u8 {
+        match self {
+            CV::Bool(_) => 0,
+            CV::Int(_) => 1,
+            CV::Str(_) => 2,
+            CV::Model(_) => 3,
+            CV::Tup(_) | CV::Fun(_) => 4,
+            CV::Rec(_) => 5,
+            CV::Set(_) => 6,
+            CV::Sym(_) => 7,
+        }
+    }
+
     pub fn set(mut xs: Vec<CV>) -> CV {
         xs.sort();
         xs.dedup();
@@ -88,7 +112,8 @@ impl CV {
         CV::Rec(fs)
     }
 
-    /// A function from its graph; domain 1..n (or empty) becomes a tuple
+    /// A function from its graph; domain 1..n (or empty) becomes a tuple, and a nonempty
+    /// domain of strings a record, as TLC makes them equal
     pub fn fun(mut kv: Vec<(CV, CV)>) -> CV {
         kv.sort_by(|a, b| a.0.cmp(&b.0));
         kv.dedup_by(|a, b| a.0 == b.0);
@@ -97,10 +122,19 @@ impl CV {
             .enumerate()
             .all(|(i, (k, _))| *k == CV::Int(i as i64 + 1));
         if is_seq {
-            CV::Tup(kv.into_iter().map(|(_, v)| v).collect())
-        } else {
-            CV::Fun(kv)
+            return CV::Tup(kv.into_iter().map(|(_, v)| v).collect());
         }
+        if kv.iter().all(|(k, _)| matches!(k, CV::Str(_))) {
+            return CV::Rec(
+                kv.into_iter()
+                    .map(|(k, v)| match k {
+                        CV::Str(n) => (n, v),
+                        _ => unreachable!(),
+                    })
+                    .collect(),
+            );
+        }
+        CV::Fun(kv)
     }
 
     pub fn as_int(&self) -> R<i64> {
@@ -404,6 +438,72 @@ impl CV {
     }
 }
 
+/// Compares two functions as TLC does: by domain size, then the domains element by
+/// element, then the values; `key` and `val` compare the `i`th key and value
+fn cmp_fun(
+    n: usize,
+    m: usize,
+    key: impl Fn(usize) -> Ordering,
+    val: impl Fn(usize) -> Ordering,
+) -> Ordering {
+    n.cmp(&m)
+        .then_with(|| {
+            (0..n)
+                .map(&key)
+                .find(|o| o.is_ne())
+                .unwrap_or(Ordering::Equal)
+        })
+        .then_with(|| {
+            (0..n)
+                .map(&val)
+                .find(|o| o.is_ne())
+                .unwrap_or(Ordering::Equal)
+        })
+}
+
+impl Ord for CV {
+    fn cmp(&self, o: &Self) -> Ordering {
+        match (self, o) {
+            (CV::Bool(a), CV::Bool(b)) => a.cmp(b),
+            (CV::Int(a), CV::Int(b)) => a.cmp(b),
+            (CV::Str(a), CV::Str(b)) | (CV::Model(a), CV::Model(b)) => a.cmp(b),
+            (CV::Tup(a), CV::Tup(b)) | (CV::Set(a), CV::Set(b)) => {
+                a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+            }
+            (CV::Rec(a), CV::Rec(b)) => cmp_fun(
+                a.len(),
+                b.len(),
+                |i| a[i].0.cmp(&b[i].0),
+                |i| a[i].1.cmp(&b[i].1),
+            ),
+            (CV::Fun(a), CV::Fun(b)) => cmp_fun(
+                a.len(),
+                b.len(),
+                |i| a[i].0.cmp(&b[i].0),
+                |i| a[i].1.cmp(&b[i].1),
+            ),
+            // a tuple's graph never equals a function's, as a function on 1..n is a tuple,
+            // but the tie still breaks one way so that the order stays total
+            (CV::Tup(a), CV::Fun(b)) => cmp_fun(
+                a.len(),
+                b.len(),
+                |i| CV::Int(i as i64 + 1).cmp(&b[i].0),
+                |i| a[i].cmp(&b[i].1),
+            )
+            .then(Ordering::Less),
+            (CV::Fun(_), CV::Tup(_)) => o.cmp(self).reverse(),
+            (CV::Sym(a), CV::Sym(b)) => a.cmp(b),
+            _ => self.kind().cmp(&o.kind()),
+        }
+    }
+}
+
+impl PartialOrd for CV {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
 /// Set equality where either side may be symbolic but finite
 pub fn set_eq(a: &CV, b: &CV) -> R<bool> {
     if a == b {
@@ -459,6 +559,8 @@ impl fmt::Display for CV {
 /// A finite universe of constants with an index, for enums and bitsets
 #[derive(Debug)]
 pub struct Univ {
+    /// The members in value order, so that ranging over a bitset's members, and `CHOOSE`
+    /// taking the first that fits, follow TLC's order
     pub list: Vec<CV>,
     pub idx: BTreeMap<CV, usize>,
     /// For a universe inferred from Init rather than declared by TypeOK, the name that
@@ -467,7 +569,10 @@ pub struct Univ {
 }
 
 impl Univ {
-    pub fn new(list: Vec<CV>) -> Self {
+    /// A universe of `list`'s members, sorted and deduplicated
+    pub fn new(mut list: Vec<CV>) -> Self {
+        list.sort();
+        list.dedup();
         let idx = list
             .iter()
             .enumerate()

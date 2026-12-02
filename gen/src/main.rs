@@ -2028,4 +2028,40 @@ mod tests {
         let err = format!("{:?}", missing.expect_err("an unknown module is refused"));
         assert!(err.contains("module NoSuchModule not found"), "{err}");
     }
+
+    /// CHOOSE and set equality follow TLC's value order, which puts smaller tuples, sets,
+    /// records and functions first and makes a function on strings a record: each ASSUME of
+    /// `tlc` holds in TLC, and `lex` expects the pick lexicographic order would give
+    #[test]
+    fn choose_follows_tlc_value_order() {
+        let tlc = compile_main(
+            "tlcorder",
+            &[(
+                "Main",
+                r#"EXTENDS FiniteSets
+ASSUME (CHOOSE t \in {<<0, 0>>, <<1>>} : TRUE) = <<1>>
+ASSUME (CHOOSE E \in SUBSET {1, 2} : 2 \in E) = {2}
+ASSUME (CHOOSE r \in {[a |-> 0, b |-> 0], [z |-> 1]} : TRUE) = [z |-> 1]
+ASSUME (CHOOSE f \in {[i \in {2, 3} |-> 0], [i \in {5} |-> 0]} : TRUE) = [i \in {5} |-> 0]
+ASSUME (CHOOSE f \in {<<0, 0>>, [i \in {7} |-> 0]} : TRUE) = [i \in {7} |-> 0]
+ASSUME [a |-> 0] = [i \in {"a"} |-> 0]
+ASSUME Cardinality({[a |-> 0], [i \in {"a"} |-> 0]}) = 1"#,
+            )],
+            "",
+        );
+        assert!(tlc.is_ok(), "{tlc:?}");
+        let lex = compile_main(
+            "lexorder",
+            &[(
+                "Main",
+                r#"ASSUME (CHOOSE E \in SUBSET {1, 2} : 2 \in E) = {1, 2}"#,
+            )],
+            "",
+        );
+        let err = format!(
+            "{:?}",
+            lex.expect_err("the lexicographic pick is not TLC's")
+        );
+        assert!(err.contains("ASSUME 1 is false"), "{err}");
+    }
 }
