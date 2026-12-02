@@ -10,6 +10,8 @@ import { ParseResult, Schema } from "effect"
 export const PROTOCOL_VERSION = 1
 export const MAX_BODY_BYTES = 512 * 1024
 export const MAX_FILES = 64
+export const MAX_NOTES = 64
+export const MAX_NOTE_CHARS = 1000
 
 const hasLetter = (s: string) => /[A-Za-z]/.test(s)
 
@@ -80,6 +82,8 @@ export const CheckResponse = Schema.Struct({
   invariant_name: Schema.optional(Schema.String),
   error: Schema.optional(Schema.String),
   trace: Schema.optional(Schema.Array(Schema.String)),
+  // the generator's notes, such as ASSUMEs it could not evaluate; absent when there are none
+  notes: Schema.optional(Schema.Array(Schema.String.pipe(Schema.maxLength(MAX_NOTE_CHARS))).pipe(Schema.maxItems(MAX_NOTES))),
 }).pipe(
   Schema.filter((r) => {
     const counts = [r.distinct, r.generated, r.depth]

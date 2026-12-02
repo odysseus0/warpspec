@@ -272,7 +272,7 @@ fn request() -> CheckRequest {
     bundle(&d.path().join("Spec.tla"), None, opts).unwrap()
 }
 
-const OK: &str = r#"{"status":"ok","job_id":"fc-abc","distinct":3,"generated":4,"depth":3,"elapsed_ms":1200,"compile_ms":0,"gpu_ms":800,"cached":true,"gpu_model":"NVIDIA H100","future_field":1}"#;
+const OK: &str = r#"{"status":"ok","job_id":"fc-abc","distinct":3,"generated":4,"depth":3,"elapsed_ms":1200,"compile_ms":0,"gpu_ms":800,"cached":true,"gpu_model":"NVIDIA H100","notes":["ASSUME A not checked"],"future_field":1}"#;
 
 #[test]
 fn check_round_trips_the_request_and_response() {
@@ -297,6 +297,7 @@ fn check_round_trips_the_request_and_response() {
     assert_eq!(resp.job_id.as_str(), "fc-abc");
     assert_eq!(resp.timing.gpu, Duration::from_millis(800));
     assert!(resp.cached);
+    assert_eq!(resp.notes, ["ASSUME A not checked"]);
     // and the response survives its own serialization
     let back: warpspec_remote_client::CheckResponse =
         serde_json::from_str(&serde_json::to_string(&resp).unwrap()).unwrap();
@@ -401,7 +402,13 @@ fn responses_outside_the_protocol_are_refused() {
     let no_counts = r#"{"status":"ok","job_id":"fc-1","distinct":null,"generated":null,"depth":null,"elapsed_ms":1,"compile_ms":0,"gpu_ms":0,"cached":false,"gpu_model":null}"#;
     let bad_job = r#"{"job_id":"../../admin","state":"pending","poll_after_ms":10}"#;
     let html_502 = "<html>bad gateway</html>";
-    for (status, body) in [(200, no_counts), (202, bad_job), (502, html_502)] {
+    let long_note = OK.replace("ASSUME A not checked", &"n".repeat(1001));
+    for (status, body) in [
+        (200, no_counts),
+        (202, bad_job),
+        (502, html_502),
+        (200, long_note.as_str()),
+    ] {
         let (url, _seen) = mock(vec![reply(status, body)]);
         let err = client(&url, Duration::from_secs(5))
             .check(&request())

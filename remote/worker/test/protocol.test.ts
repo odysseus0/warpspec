@@ -42,12 +42,22 @@ describe("CheckResponse", () => {
     expect(Either.isRight(Schema.decodeUnknownEither(CheckResponse)({ ...OK_RESPONSE, future: 1 }))).toBe(true)
   })
 
+  it("keeps the generator's notes through a decode and an encode", () => {
+    const withNotes = { ...OK_RESPONSE, notes: ["ASSUME A not checked"] }
+    const decoded = Schema.decodeUnknownSync(CheckResponse)(withNotes)
+    expect(Schema.encodeSync(CheckResponse)(decoded)).toEqual(withNotes)
+    expect(Schema.encodeSync(CheckResponse)(Schema.decodeUnknownSync(CheckResponse)(OK_RESPONSE))).not.toHaveProperty("notes")
+  })
+
   it.each([
     ["ok without counts", { ...OK_RESPONSE, distinct: null }],
     ["invariant without a name", { ...OK_RESPONSE, status: "invariant", distinct: null, generated: null, depth: null }],
     ["error without a message", { ...OK_RESPONSE, status: "error", distinct: null, generated: null, depth: null }],
     ["a job id with a slash", { ...OK_RESPONSE, job_id: "../x" }],
     ["negative counts", { ...OK_RESPONSE, distinct: -1 }],
+    ["a note that is not a string", { ...OK_RESPONSE, notes: [1] }],
+    ["too many notes", { ...OK_RESPONSE, notes: Array.from({ length: 65 }, () => "n") }],
+    ["an overlong note", { ...OK_RESPONSE, notes: ["n".repeat(1001)] }],
   ])("refuses %s", (_, body) => {
     expect(Either.isLeft(Schema.decodeUnknownEither(CheckResponse)(body))).toBe(true)
   })

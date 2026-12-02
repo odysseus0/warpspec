@@ -17,6 +17,9 @@ const SPEC: &str = "---- MODULE Spec ----\nEXTENDS Naturals, Helper\nVARIABLE x\
 const HELPER: &str = "---- MODULE Helper ----\nK == 1\n====\n";
 const CFG: &str = "INIT Init\nNEXT Next\n";
 
+/// A gateway answer: status, extra headers and body
+type Reply = (u16, Vec<(&'static str, &'static str)>, String);
+
 /// One request as the mock gateway saw it
 #[derive(Debug)]
 struct Seen {
@@ -27,9 +30,7 @@ struct Seen {
 }
 
 /// A gateway answering each connection with the next `(status, extra headers, body)`
-fn mock(
-    replies: Vec<(u16, Vec<(&'static str, &'static str)>, String)>,
-) -> (String, mpsc::Receiver<Seen>) {
+fn mock(replies: Vec<Reply>) -> (String, mpsc::Receiver<Seen>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (tx, rx) = mpsc::channel();
@@ -42,11 +43,7 @@ fn mock(
     (url, rx)
 }
 
-fn serve(
-    mut conn: TcpStream,
-    (status, headers, body): (u16, Vec<(&'static str, &'static str)>, String),
-    tx: &mpsc::Sender<Seen>,
-) {
+fn serve(mut conn: TcpStream, (status, headers, body): Reply, tx: &mpsc::Sender<Seen>) {
     let mut reader = BufReader::new(conn.try_clone().unwrap());
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
@@ -90,7 +87,7 @@ fn serve(
     let _ = conn.write_all(out.as_bytes());
 }
 
-fn ok(body: Value) -> (u16, Vec<(&'static str, &'static str)>, String) {
+fn ok(body: Value) -> Reply {
     (200, vec![], body.to_string())
 }
 
@@ -143,7 +140,7 @@ fn json_of(o: &Output) -> Value {
 }
 
 /// Runs a JSON remote check against a gateway giving `reply`, returning the report and exit code
-fn check_against(reply: (u16, Vec<(&'static str, &'static str)>, String)) -> (Value, i32) {
+fn check_against(reply: Reply) -> (Value, i32) {
     let (url, _rx) = mock(vec![reply]);
     let d = spec_dir();
     let o = warpspec(d.path(), &["--remote", "--remote-url", &url, "--json"])
@@ -154,9 +151,11 @@ fn check_against(reply: (u16, Vec<(&'static str, &'static str)>, String)) -> (Va
 
 #[test]
 fn sends_the_bundle_options_and_key_then_reports_the_counts() {
+    let skipped = "SAFETY ONLY: PROPERTY Live not checked (--skip-liveness)";
+    let assume = "ASSUME Assert(FALSE, \"x\") at Spec.tla not checked";
     let (url, rx) = mock(vec![ok(done(
         "ok",
-        json!({"distinct": 3, "generated": 4, "depth": 3}),
+        json!({"distinct": 3, "generated": 4, "depth": 3, "notes": [assume, skipped]}),
     ))]);
     let d = spec_dir();
     let o = warpspec(
@@ -206,13 +205,10 @@ fn sends_the_bundle_options_and_key_then_reports_the_counts() {
         json!({"distinct": 3, "generated": 4, "depth": 3})
     );
     assert_eq!(r["runner"]["job_id"], "fc-1");
+    // the generator's notes, sorted as a local check sorts them
+    assert_eq!(r["unchecked_assumptions"], json!([assume]));
     let notes = r["notes"].as_array().unwrap();
-    assert!(
-        notes
-            .iter()
-            .any(|n| n.as_str().unwrap().starts_with("safety only")),
-        "{notes:?}"
-    );
+    assert_eq!(notes[0], skipped, "{notes:?}");
     assert!(
         notes
             .iter()
@@ -436,6 +432,37 @@ fn refuses_bad_addresses_options_and_local_only_flags_before_sending() {
     }
     let (r, code) = run(&["--remote-url", "http://127.0.0.1:9", "--json"]);
     assert_eq!((code, &r["error"]["kind"]), (1, &json!("usage")));
+}
+
+#[cfg(unix)]
+#[test]
+fn never_uploads_a_default_config_that_links_out_of_the_spec_directory() {
+    let (url, rx) = mock(vec![ok(done(
+        "ok",
+        json!({"distinct": 3, "generated": 4, "depth": 3}),
+    ))]);
+    let d = spec_dir();
+    let private = tempfile::tempdir().unwrap();
+    fs::write(private.path().join("secret.cfg"), "INIT Secret\n").unwrap();
+    fs::remove_file(d.path().join("Spec.cfg")).unwrap();
+    std::os::unix::fs::symlink(private.path().join("secret.cfg"), d.path().join("Spec.cfg"))
+        .unwrap();
+    let o = warpspec(d.path(), &["--remote", "--remote-url", &url, "--json"])
+        .output()
+        .unwrap();
+    let r = json_of(&o);
+    assert_eq!(
+        (o.status.code(), &r["error"]["kind"]),
+        (Some(1), &json!("usage"))
+    );
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("outside the spec directory"),
+        "{r}"
+    );
+    assert!(rx.try_recv().is_err(), "a request reached the gateway");
 }
 
 #[test]

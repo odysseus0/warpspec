@@ -238,6 +238,7 @@ describe("GET /v1/jobs/{id}", () => {
   it.each<[string, UpstreamReply, number, string]>([
     ["the backend lost it", { status: 404, body: { error: { code: "not_found", message: "no such job" } } }, 404, "not_found"],
     ["it ran past the backend's limit", { status: 504, body: { error: { code: "upstream_timeout", message: "the check ran past the backend's time limit" } } }, 504, "upstream_timeout"],
+    ["it crashed", { status: 500, body: { error: { code: "job_failed", message: "the check failed on the backend" } } }, 502, "upstream_error"],
   ])("ends a job when %s, charges its reservation, and stops asking the backend", async (_, reply, status, code) => {
     const h = harness(BASE_ENV, [{ status: 202, body: accepted }, reply])
     await handle(post(SPEC_BODY), h.deps)
@@ -248,6 +249,21 @@ describe("GET /v1/jobs/{id}", () => {
     h.advance(5_000)
     expect((await handle(get("/v1/jobs/fc-slow1"), h.deps)).status).toBe(404)
     expect(h.calls).toHaveLength(2)
+  })
+
+  it("keeps a job open when the backend fails to answer a poll", async () => {
+    const h = harness(BASE_ENV, [
+      { status: 202, body: accepted },
+      { status: 500, body: { error: { code: "internal", message: "the backend failed" } } },
+      { status: 200, body: finished },
+    ])
+    await handle(post(SPEC_BODY), h.deps)
+    const failed = await handle(get("/v1/jobs/fc-slow1"), h.deps)
+    expect([failed.status, (await errorOf(failed)).code]).toEqual([502, "upstream_error"])
+    expect(await usage(h, await callerName())).toEqual({ usedMs: 135_000, inFlight: 1 })
+    h.advance(1_000)
+    expect((await handle(get("/v1/jobs/fc-slow1"), h.deps)).status).toBe(200)
+    expect(await usage(h, await callerName())).toEqual({ usedMs: 65_000, inFlight: 0 })
   })
 
   it("hides a job from every other caller", async () => {

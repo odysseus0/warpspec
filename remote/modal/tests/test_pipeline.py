@@ -328,6 +328,54 @@ def test_compile_runs_gen_ptx_host_in_order(layout):
     assert layout.embedded_ptx.read_text() == ".version 8.7\n"
 
 
+def test_compile_keeps_the_generators_notes_scrubbed(layout):
+    err = (
+        "/opt/warpspec/user/model.rs: 4 words, 45 slots\n"
+        '\x1b[33mnote: ASSUME Assert(FALSE, "x") at /opt/warpspec/user/spec/Spec.tla not checked\x1b[0m\n'
+        "note: SAFETY ONLY: PROPERTY Live not checked (--skip-liveness)\n"
+        "warning: not a note\n"
+    )
+    out = compile_model(req(), layout, base_env={}, run=FakeToolchain(layout, gen=done(err=err)))
+    assert isinstance(out, Built)
+    assert out.notes == (
+        'ASSUME Assert(FALSE, "x") at Spec.tla not checked',
+        "SAFETY ONLY: PROPERTY Live not checked (--skip-liveness)",
+    )
+
+
+def test_untrusted_results_are_parsed_back_from_plain_data():
+    built = Built(b"\x7fELF", 12, ("ASSUME A not checked",))
+    refused = Refused("unsupported", "VIEW is refused", 3, True)
+    for o in (built, refused):
+        assert pipeline.compile_from_wire(pipeline.compile_to_wire(o)) == o
+    run = RunOutcome("ok", 900, "NVIDIA L40S", counts=(3, 4, 2))
+    inv = RunOutcome("invariant", 5, "G", invariant_name="TypeOK")
+    for r in (run, inv):
+        assert pipeline.run_from_wire(pipeline.run_to_wire(r)) == r
+    bad_compiles = [
+        None,
+        {**pipeline.compile_to_wire(built), "extra": 1},
+        {**pipeline.compile_to_wire(built), "binary": "text"},
+        {**pipeline.compile_to_wire(built), "notes": [1]},
+        {**pipeline.compile_to_wire(built), "compile_ms": True},
+        {**pipeline.compile_to_wire(refused), "status": "ok"},
+        {**pipeline.compile_to_wire(refused), "cacheable": 1},
+    ]
+    for d in bad_compiles:
+        with pytest.raises(ValueError):
+            pipeline.compile_from_wire(d)
+    bad_runs = [
+        [],
+        {**pipeline.run_to_wire(run), "status": "pwned"},
+        {**pipeline.run_to_wire(run), "counts": [1, 2]},
+        {**pipeline.run_to_wire(run), "counts": [1, 2, -3]},
+        {**pipeline.run_to_wire(run), "gpu_model": 7},
+    ]
+    for d in bad_runs:
+        with pytest.raises(ValueError):
+            pipeline.run_from_wire(d)
+
+
 @pytest.mark.parametrize(
     "step,result,status,cacheable,needle",
     [
@@ -377,6 +425,13 @@ def test_forbidden_constructs_catch_injection_and_spare_real_models():
     assert pipeline.forbidden_constructs(names) == []
     smuggled = 'pub const VAR_NAMES: &[&str] = &["a"]; use std::fs;\n'
     assert pipeline.forbidden_constructs(smuggled) == ["std"]
+    # and so are action and invariant names, written with `{:?}` so quotes inside are escaped
+    tables = 'pub const SLOT_NAMES: &[&str] = &["alloc", "Send(\\"std\\")"];\npub const INVARIANT_NAMES: &[&str] = &["core"];\n'
+    assert pipeline.forbidden_constructs(tables) == []
+    # in rust `"a\"]; ..."` is one literal, while `"a\\"` ends at its second quote and leaves code after it
+    assert pipeline.forbidden_constructs('pub const SLOT_NAMES: &[&str] = &["a\\"]; use std::fs; //"];\n') == []
+    escaped = 'pub const SLOT_NAMES: &[&str] = &["a\\\\"]; use std::fs;\n'
+    assert pipeline.forbidden_constructs(escaped) == ["std"]
     # comment lines may name anything, and a form feed doesn't end a rust line comment; code before
     # a trailing comment, and a line indented with anything but spaces and tabs, is still scanned
     table = "//! - alloc: [3 keys -> subset of 2 values]\n    // std::env\nfn f() {}\n"
@@ -444,10 +499,10 @@ def test_cache_round_trips_and_checks_integrity(tmp_path):
     cache = ArtifactCache(tmp_path, commit=lambda: commits.append(1))
     k = compile_key(req(), "rev")
     assert cache.load(k) is None
-    assert cache.store(k, Built(b"bin", 1234)) and commits == [1]
-    assert cache.load(k) == Built(b"bin", 1234)
+    assert cache.store(k, Built(b"bin", 1234, ("ASSUME A not checked",))) and commits == [1]
+    assert cache.load(k) == Built(b"bin", 1234, ("ASSUME A not checked",))
     assert not cache.store(k, Built(b"other", 1))
-    (tmp_path / "v1" / k[:2] / k / "host").write_bytes(b"tampered")
+    (tmp_path / f"v{pipeline.CACHE_FORMAT}" / k[:2] / k / "host").write_bytes(b"tampered")
     assert cache.load(k) is None
     k2 = compile_key(req(), "rev2")
     assert not cache.store(k2, Refused("error", "PTX build failed", 5, cacheable=False))
@@ -463,7 +518,7 @@ def test_run_check_builds_once_then_hits_the_cache(tmp_path):
 
     def build(r):
         builds.append(r)
-        return Built(b"bin", 42000)
+        return Built(b"bin", 42000, ("ASSUME A not checked",))
 
     def run(tier, binary, opts):
         runs.append((tier, binary, opts.slots))
@@ -476,6 +531,8 @@ def test_run_check_builds_once_then_hits_the_cache(tmp_path):
     assert len(builds) == 1 and runs == [("h100", b"bin", 1 << 20)] * 2
     assert (first.cached, first.compile_ms, second.cached, second.compile_ms) == (False, 42000, True, 0)
     assert second.wire()["distinct"] == 3 and second.job_id == "fc-2" and second.gpu_ms == 900
+    # the generator's notes come back on a cache hit too
+    assert first.wire()["notes"] == second.wire()["notes"] == ["ASSUME A not checked"]
 
 
 def test_a_failing_cache_write_still_runs_the_check(tmp_path):
@@ -501,9 +558,9 @@ def test_prune_drops_old_entries_then_the_oldest_over_the_byte_limit(tmp_path):
     day = 86400.0
     for i, k in enumerate(keys):
         assert cache.store(k, Built(b"x" * 1000, 1))
-        meta = tmp_path / "v1" / k[:2] / k / "meta.json"
+        meta = tmp_path / f"v{pipeline.CACHE_FORMAT}" / k[:2] / k / "meta.json"
         os.utime(meta, (i * day, i * day))
-    (tmp_path / "v0" / "aa").mkdir(parents=True)
+    (tmp_path / "v1" / "aa").mkdir(parents=True)
     stale_tmp = tmp_path / "tmp" / "stale"
     stale_tmp.mkdir()
     os.utime(stale_tmp, (0, 0))
@@ -511,7 +568,7 @@ def test_prune_drops_old_entries_then_the_oldest_over_the_byte_limit(tmp_path):
     out = cache.prune(max_bytes=2500, max_age_s=9.5 * day, now=10 * day)
     assert [cache.load(k) is not None for k in keys] == [False, False, True, True]
     assert out["removed"] == 2 and out["kept"] == 2 and out["bytes"] < 2500
-    assert not (tmp_path / "v0").exists() and not stale_tmp.exists()
+    assert not (tmp_path / "v1").exists() and not stale_tmp.exists()
 
 
 def test_run_check_reports_a_refusal_without_a_gpu(tmp_path):

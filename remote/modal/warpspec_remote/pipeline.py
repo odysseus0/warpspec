@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from .protocol import CheckRequest, CheckResponse, Options, is_file_name
+from .protocol import MAX_NOTE_CHARS, MAX_NOTES, CheckRequest, CheckResponse, Options, is_file_name
 
 # the PTX arch: sm_89 PTX loads on an L40S and JITs forward onto an H100 (sm_90)
 ARCH = "sm_89"
@@ -33,7 +33,7 @@ MODEL_NAME = "user"
 DEFAULT_SLOTS = 1 << 27
 DEFAULT_INT_BITS = 5
 FRONTIER = 1 << 25
-CACHE_FORMAT = 1
+CACHE_FORMAT = 2
 log = logging.getLogger("warpspec_remote")
 
 
@@ -128,10 +128,12 @@ class Layout:
 
 @dataclass(frozen=True)
 class Built:
-    """A host binary with the user's model and kernels compiled in"""
+    """A host binary with the user's model and kernels compiled in, and the generator's notes,
+    such as ASSUMEs it could not evaluate or PROPERTY entries --skip-liveness left unchecked"""
 
     binary: bytes
     compile_ms: int
+    notes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -157,6 +159,81 @@ class RunOutcome:
     counts: tuple[int, int, int] | None = None
     invariant_name: str | None = None
     error: str | None = None
+
+
+# ---- plain data across the Modal function boundary ----
+# The build and GPU functions run untrusted code, so their results cross to `check_job` as plain
+# dicts (Modal's `allow_pickle=False` sends CBOR) and are parsed back here, never unpickled
+
+
+def _strs(v: object, field: str) -> tuple[str, ...]:
+    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+        raise ValueError(f"{field} must be a list of strings")
+    return tuple(v)
+
+
+def _int(v: object, field: str) -> int:
+    if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+        raise ValueError(f"{field} must be a non-negative integer")
+    return v
+
+
+def compile_to_wire(o: CompileOutcome) -> dict:
+    if isinstance(o, Built):
+        return {"kind": "built", "binary": o.binary, "compile_ms": o.compile_ms, "notes": list(o.notes)}
+    return {
+        "kind": "refused",
+        "status": o.status,
+        "error": o.error,
+        "compile_ms": o.compile_ms,
+        "cacheable": o.cacheable,
+    }
+
+
+def compile_from_wire(d: object) -> CompileOutcome:
+    """Parses `build_model`'s result; raises ValueError on anything else"""
+    if not isinstance(d, dict):
+        d = {}
+    if d.get("kind") == "built" and set(d) == {"kind", "binary", "compile_ms", "notes"}:
+        if not isinstance(d["binary"], bytes):
+            raise ValueError("binary must be bytes")
+        return Built(d["binary"], _int(d["compile_ms"], "compile_ms"), _strs(d["notes"], "notes"))
+    if d.get("kind") == "refused" and set(d) == {"kind", "status", "error", "compile_ms", "cacheable"}:
+        if d["status"] not in ("unsupported", "error") or not isinstance(d["error"], str):
+            raise ValueError("a refusal needs a status and an error")
+        if not isinstance(d["cacheable"], bool):
+            raise ValueError("cacheable must be a bool")
+        return Refused(d["status"], d["error"], _int(d["compile_ms"], "compile_ms"), d["cacheable"])
+    raise ValueError("not a compile outcome")
+
+
+def run_to_wire(r: RunOutcome) -> dict:
+    return {
+        "status": r.status,
+        "gpu_ms": r.gpu_ms,
+        "gpu_model": r.gpu_model,
+        "counts": list(r.counts) if r.counts else None,
+        "invariant_name": r.invariant_name,
+        "error": r.error,
+    }
+
+
+def run_from_wire(d: object) -> RunOutcome:
+    """Parses a GPU function's result; raises ValueError on anything else"""
+    keys = {"status", "gpu_ms", "gpu_model", "counts", "invariant_name", "error"}
+    if not isinstance(d, dict) or set(d) != keys:
+        raise ValueError("not a run outcome")
+    if d["status"] not in ("ok", "invariant", "deadlock", "error"):
+        raise ValueError("unknown run status")
+    for k in ("gpu_model", "invariant_name", "error"):
+        if d[k] is not None and not isinstance(d[k], str):
+            raise ValueError(f"{k} must be a string or None")
+    counts = d["counts"]
+    if counts is not None:
+        if not isinstance(counts, list) or len(counts) != 3:
+            raise ValueError("counts must be three integers")
+        counts = tuple(_int(c, "counts") for c in counts)
+    return RunOutcome(d["status"], _int(d["gpu_ms"], "gpu_ms"), d["gpu_model"], counts, d["invariant_name"], d["error"])
 
 
 # ---- cache keys ----
@@ -364,17 +441,29 @@ _FORBIDDEN = re.compile(
 )
 _INNER_ATTR = re.compile(r"#\s*!\s*\[(?!allow\()")
 # whole lines the generator emits that would otherwise match `_FORBIDDEN`: the inline modules'
-# headers, and the table of state variable names, whose identifiers may be words such as `alloc`
-# (a name in quotes is data, and an identifier can't hold a quote or a backslash)
+# headers, and the tables of variable, action and invariant names, which may be words such as
+# `alloc`. The generator writes those names with `{:?}`, so each is one plain string literal
+# with its quotes and backslashes escaped, and a line that is nothing but such literals in the
+# table's own syntax holds no code
+_STR = r'"(?:[^"\\\n]|\\.)*"'
 _EMITTED = re.compile(
     r"[ \t]*(?:pub mod (?:trace|live) \{|use core::fmt::\{self, Write\};"
-    r'|pub const VAR_NAMES: &\[&str\] = &\[(?:"[A-Za-z_][A-Za-z0-9_]*"(?:, "[A-Za-z_][A-Za-z0-9_]*")*)?\];)[ \t]*'
+    rf"|pub const (?:VAR|SLOT|INVARIANT)_NAMES: &\[&str\] = &\[(?:{_STR}(?:, {_STR})*)?\];)[ \t]*"
 )
 
 
 # the generator writes `pub const ON: bool = true;` in the model's `live` module when the cfg has
 # PROPERTY entries it checks; the GPU driver checks safety only and refuses such a model
 _LIVE_ON = re.compile(r"^[ \t]*pub const ON: bool = true;", re.MULTILINE)
+
+
+_NOTE = re.compile(r"^note: (.+)$", re.MULTILINE)
+
+
+def generator_notes(stderr: str) -> tuple[str, ...]:
+    """The generator's `note:` lines, scrubbed of server paths, as many as a response carries"""
+    found = (scrub(n, MAX_NOTE_CHARS) for n in _NOTE.findall(_ANSI.sub("", stderr)))
+    return tuple(n for n in found if n)[:MAX_NOTES]
 
 
 def checks_properties(src: str) -> bool:
@@ -499,7 +588,7 @@ def compile_model(
         return refuse("unsupported", f"the host build ran past {limits.host_timeout_s:.0f} s")
     if h.returncode != 0:
         return refuse("error", "the host build failed: " + scrub(h.text, limits.max_error_chars))
-    return Built(layout.host_bin.read_bytes(), ms())
+    return Built(layout.host_bin.read_bytes(), ms(), generator_notes(g.stderr))
 
 
 # ---- the GPU run ----
@@ -613,7 +702,7 @@ class ArtifactCache:
                 blob = (d / "host").read_bytes()
                 if hashlib.sha256(blob).hexdigest() != meta["sha256"]:
                     return None
-                return Built(blob, int(meta["compile_ms"]))
+                return Built(blob, int(meta["compile_ms"]), _strs(meta["notes"], "notes"))
             if meta["kind"] == "refused":
                 return Refused(meta["status"], meta["error"], int(meta["compile_ms"]), True)
         except (OSError, ValueError, KeyError, TypeError):
@@ -644,6 +733,7 @@ class ArtifactCache:
                 "kind": "built",
                 "sha256": hashlib.sha256(outcome.binary).hexdigest(),
                 "compile_ms": outcome.compile_ms,
+                "notes": list(outcome.notes),
             }
         else:
             meta = {
@@ -744,6 +834,7 @@ def run_check(
         gpu_model=r.gpu_model,
         invariant_name=r.invariant_name,
         error=r.error,
+        notes=list(outcome.notes),
         **counts,
     )
 

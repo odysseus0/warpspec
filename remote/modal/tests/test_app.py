@@ -26,7 +26,12 @@ def test_app_defines_every_function_with_untrusted_ones_locked_down():
     assert app.app.name == "warpspec-remote"
     for name in ("build_model", "run_l40s", "run_h100", "check_job", "api"):
         assert isinstance(getattr(app, name), modal.Function), name
-    assert app.UNTRUSTED == {"block_network": True, "restrict_modal_access": True, "single_use_containers": True}
+    assert app.UNTRUSTED == {
+        "block_network": True,
+        "restrict_modal_access": True,
+        "single_use_containers": True,
+        "allow_pickle": False,
+    }
     assert set(app.RUNNERS) == {"l40s", "h100"}
     # the time budgets of remote/README.md
     assert (app.LIMITS.gen_timeout_s, app.LIMITS.ptx_timeout_s, app.LIMITS.gpu_timeout_s) == (30, 90, 60)

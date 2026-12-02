@@ -5,7 +5,7 @@
  * check is admitted it holds a GPU reservation in the caller's limiter and in the global one, and
  * every path from there settles both: to the GPU time used (plus weighted build time) when the backend answers, to nothing
  * when the backend refuses the request, and to the full reservation when the outcome is unknown
- * (a timeout, a lost job or a malformed answer), since the GPU may have run
+ * (a timeout, a lost or crashed job, or a malformed answer), since the GPU may have run
  */
 import { Duration, Effect, Schema } from "effect"
 import { type Config, parseConfig, sha256Hex } from "./config"
@@ -173,14 +173,19 @@ const decodeUpstream = <A, I>(schema: Schema.Schema<A, I>, text: string): Effect
     Effect.mapError(() => new UpstreamError({ message: "the backend answered outside the protocol" })),
   )
 
-/** The backend's own error message, when it sent one in the protocol's shape */
-const upstreamMessage = (text: string, fallback: string): string => {
+const upstreamError = (text: string): { code: string; message: string } | undefined => {
   try {
-    return Schema.decodeUnknownSync(ErrorBody)(JSON.parse(text)).error.message
+    return Schema.decodeUnknownSync(ErrorBody)(JSON.parse(text)).error
   } catch {
-    return fallback
+    return undefined
   }
 }
+
+/** The backend's own error message, when it sent one in the protocol's shape */
+const upstreamMessage = (text: string, fallback: string): string => upstreamError(text)?.message ?? fallback
+
+/** The backend's code for a job that crashed and will never answer, unlike a backend that failed to */
+const JOB_FAILED = "job_failed"
 
 /**
  * What a finished check is charged, in GPU milliseconds: the GPU run plus a container's startup,
@@ -304,6 +309,11 @@ const job = (request: Request, deps: Deps, config: Config, rawId: string) =>
         yield* abandon()
         return yield* new UpstreamTimeout({ message: upstreamMessage(up.text, "the check ran past the backend's time limit") })
       default:
+        // any other failure may pass, so the job stays open to the next poll
+        if (up.status === 500 && upstreamError(up.text)?.code === JOB_FAILED) {
+          yield* abandon()
+          return yield* new UpstreamError({ message: "the check failed on the backend" })
+        }
         return yield* new UpstreamError({ message: `the backend answered ${up.status}` })
     }
   })

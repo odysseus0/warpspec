@@ -135,7 +135,10 @@ service that can't be reached; the JSON `error.kind` is then `generation`, `capa
 or `remote`). The service sends TLC's three totals only, so the JSON `stats` hold `distinct`,
 `generated` and `depth`, and there is no counterexample trace. A config with a `PROPERTY` is
 refused as `unsupported`, since the GPU checks safety only; pass `--skip-liveness` to check its
-invariants anyway, and the report then notes that the properties were not checked.
+invariants anyway. The service sends back the generator's notes, so the report lists what it left
+unchecked as a local check does: the `PROPERTY` entries `--skip-liveness` skipped (a `[]P`
+property with `P` a state predicate is still checked as an invariant) in `notes`, and any `ASSUME`
+it could not evaluate in `unchecked_assumptions`.
 
 ### Operating it
 

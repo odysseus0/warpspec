@@ -15,7 +15,9 @@ Four functions, each with only what it needs:
 
 `build_model` and the GPU functions handle user input, so they get no secret, no Volume, no network
 and no Modal API access, and each container serves one input and is then thrown away, so nothing a
-check leaves behind can reach the next one. See remote/SECURITY.md"""
+check leaves behind can reach the next one. Their results reach `check_job` as plain data (CBOR,
+`allow_pickle=False`), which `check_job` parses, so code a spec manages to run there can't run code in
+`check_job` by returning a pickle. See remote/SECURITY.md"""
 
 from __future__ import annotations
 
@@ -145,13 +147,19 @@ web_image = (
 )
 # only the web image has FastAPI; the other containers skip this import
 with web_image.imports():
-    from warpspec_remote.web import JobNotFound, JobTimedOut, create_app
+    from warpspec_remote.web import JobFailed, JobNotFound, JobTimedOut, create_app
 
 app = modal.App("warpspec-remote")
 cache = modal.Volume.from_name("warpspec-remote-cache", create_if_missing=True)
 
-# untrusted input: no network, no Modal API, no secrets, no Volume, one input per container
-UNTRUSTED = {"block_network": True, "restrict_modal_access": True, "single_use_containers": True}
+# untrusted input: no network, no Modal API, no secrets, no Volume, one input per container, and
+# plain data in and out
+UNTRUSTED = {
+    "block_network": True,
+    "restrict_modal_access": True,
+    "single_use_containers": True,
+    "allow_pickle": False,
+}
 
 
 @app.function(
@@ -162,32 +170,34 @@ UNTRUSTED = {"block_network": True, "restrict_modal_access": True, "single_use_c
     max_containers=8,
     **UNTRUSTED,
 )
-def build_model(req: dict) -> pipeline.CompileOutcome:
-    return pipeline.compile_model(CheckRequest.model_validate(req), LAYOUT, LIMITS)
+def build_model(req: dict) -> dict:
+    return pipeline.compile_to_wire(pipeline.compile_model(CheckRequest.model_validate(req), LAYOUT, LIMITS))
 
 
-def _run(binary: bytes, opts: dict) -> pipeline.RunOutcome:
+def _run(binary: bytes, opts: dict) -> dict:
     with tempfile.TemporaryDirectory() as d:
-        return pipeline.run_on_gpu(binary, Options.model_validate(opts), pathlib.Path(d), LIMITS)
+        return pipeline.run_to_wire(pipeline.run_on_gpu(binary, Options.model_validate(opts), pathlib.Path(d), LIMITS))
 
 
 GPU_TIMEOUT = int(LIMITS.gpu_timeout_s + 60)
 
 
 @app.function(image=run_image, gpu="L40S", timeout=GPU_TIMEOUT, max_containers=4, **UNTRUSTED)
-def run_l40s(binary: bytes, opts: dict) -> pipeline.RunOutcome:
+def run_l40s(binary: bytes, opts: dict) -> dict:
     return _run(binary, opts)
 
 
 @app.function(image=run_image, gpu="H100", timeout=GPU_TIMEOUT, max_containers=2, **UNTRUSTED)
-def run_h100(binary: bytes, opts: dict) -> pipeline.RunOutcome:
+def run_h100(binary: bytes, opts: dict) -> dict:
     return _run(binary, opts)
 
 
 RUNNERS = {"l40s": run_l40s, "h100": run_h100}
 
 
-@app.function(image=run_image, volumes={CACHE_MOUNT: cache}, timeout=600, max_containers=16)
+# allow_pickle=False also turns pickle off for the calls it makes, so it never unpickles what
+# build_model or a GPU function returns
+@app.function(image=run_image, volumes={CACHE_MOUNT: cache}, timeout=600, max_containers=16, allow_pickle=False)
 def check_job(req: dict) -> dict:
     parsed = CheckRequest.model_validate(req)
     store = pipeline.ArtifactCache(pathlib.Path(CACHE_MOUNT), commit=cache.commit, reload=cache.reload)
@@ -196,8 +206,8 @@ def check_job(req: dict) -> dict:
         modal.current_function_call_id() or "unknown",
         store,
         GENERATOR_VERSION,
-        compile_fn=lambda r: build_model.remote(r.model_dump()),
-        run_fn=lambda tier, binary, opts: RUNNERS[tier].remote(binary, opts.model_dump()),
+        compile_fn=lambda r: pipeline.compile_from_wire(build_model.remote(r.model_dump())),
+        run_fn=lambda tier, binary, opts: pipeline.run_from_wire(RUNNERS[tier].remote(binary, opts.model_dump())),
     )
     return resp.model_dump()
 
@@ -224,6 +234,10 @@ class ModalBackend:
         except modal.exception.FunctionTimeoutError as e:
             # how much GPU time the job used is unknown, so the gateway charges its whole reservation
             raise JobTimedOut(job_id) from e
+        # check_job raised or its container died; check_job has allow_pickle=False, so its own
+        # exceptions arrive as FunctionCallError, a RemoteError
+        except (modal.exception.RemoteError, modal.exception.InternalFailure) as e:
+            raise JobFailed(job_id) from e
         except (TimeoutError, modal.exception.TimeoutError):
             return None
 

@@ -65,8 +65,10 @@ What `remote/` does now:
   such as `alloc`. It also skips the exact lines the generator emits for its inline `trace` and
   `live` modules (`pub mod trace {`, `pub mod live {`, `use core::fmt::{self, Write};`), whose
   single-level `super::` paths reach only the model and the host module that includes it, and the
-  `pub const VAR_NAMES` line when it holds only quoted identifiers, since spec variables may be
-  named `alloc` or `std`.
+  `VAR_NAMES`, `SLOT_NAMES` and `INVARIANT_NAMES` tables when a line holds nothing but string
+  literals in the table's own syntax, since variables, actions and invariants may be named `alloc`
+  or `std`. The generator writes those names with `{:?}`, so each is one Rust string literal with
+  its quotes and backslashes escaped, and the scan reads a literal the way rustc does.
   Generated models use none of the refused constructs outside comments: every committed model in
   `model/gen/` passes (`tests/test_pipeline.py`), as do all 232 models master's generator
   produces from the `.cfg` files under `specs/` and the Examples corpus (64 of them carry
@@ -79,7 +81,10 @@ What `remote/` does now:
   could read only the public source tree and toolchains baked into the image, and use at most one
   check's CPU and GPU time.
 - The binary a build produces goes back through `check_job`, the only function that writes to the
-  cache Volume, so injected code can't poison other users' cached builds.
+  cache Volume, so injected code can't poison other users' cached builds. Those functions and
+  `check_job` are defined with `allow_pickle=False`, so results cross as plain data (CBOR) that
+  `check_job` parses (`pipeline.compile_from_wire`, `pipeline.run_from_wire`), never as a pickle
+  that would run code in `check_job` when it is read.
 
 The denylist is a stopgap. It can't recognize code that only corrupts the check's own process,
 so until `gen/` is fixed a result is only as trustworthy as the spec that produced it: injected

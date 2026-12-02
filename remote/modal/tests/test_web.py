@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from warpspec_remote.protocol import CheckRequest, CheckResponse
-from warpspec_remote.web import JobNotFound, JobTimedOut, create_app
+from warpspec_remote.web import JobFailed, JobNotFound, JobTimedOut, create_app
 
 TOKEN = "tok-123"
 AUTH = {"authorization": f"Bearer {TOKEN}"}
@@ -110,6 +110,17 @@ def test_a_check_past_the_backend_limit_is_a_504_on_submit_and_poll():
     assert (r.status_code, r.json()) == (504, expected)
     r = c.get("/v1/jobs/fc-job1", headers=AUTH)
     assert (r.status_code, r.json()) == (504, expected)
+
+
+def test_a_crashed_job_is_told_apart_from_an_unhandled_error():
+    class Crashing(FakeBackend):
+        def result(self, job_id, timeout_s):
+            raise JobFailed(job_id)
+
+    c = client(Crashing())
+    expected = {"error": {"code": "job_failed", "message": "the check failed on the backend"}}
+    for r in (c.post("/v1/check", json=BODY, headers=AUTH), c.get("/v1/jobs/fc-job1", headers=AUTH)):
+        assert (r.status_code, r.json()) == (500, expected)
 
 
 @pytest.mark.parametrize("path,status", [("/v1/jobs/fc-nope", 404), ("/v1/jobs/bad.id", 404), ("/v1/nothing", 404)])

@@ -86,6 +86,7 @@ its fields.
 | `invariant_name` | string | Present exactly when `status` is `invariant` |
 | `error` | string | Present exactly when `status` is `error` or `unsupported`. Server paths are scrubbed. When the search itself failed, it is the host's comma-separated `checker error:` list as printed (such as `encoding overflow` or `error evaluating invariant Inv`), which `warpspec` ranks into the same exit codes as a local run; when the generator refused the spec, it is the generator's report |
 | `trace` | array of strings | Reserved for counterexample traces; never sent by version 1 |
+| `notes` | array of strings | The generator's notes, such as an `ASSUME` it could not evaluate (`ASSUME ... not checked`) or the `PROPERTY` entries `skip_liveness` left unchecked. At most 64, each at most 1000 characters, server paths scrubbed. Absent when there are none, which older backends also send |
 
 A spec violation is a `200` with `status` other than `ok`; only gateway and backend failures use
 error codes.
@@ -104,8 +105,9 @@ Answers `200` with the check response once the job has finished, or `202` with t
 above while it runs. The gateway only lets the caller that submitted a job poll it, and answers
 `404` to anyone else and for unknown or expired jobs (kept 24 hours). A running job may be polled
 at most once a second; a faster poll gets `429 rate_limited` with `Retry-After`, and the job keeps
-running. A job the backend has lost (`404`) or stopped at its own time limit (`504
-upstream_timeout`) ends there: later polls get `404`.
+running. A job the backend has lost (`404`), stopped at its own time limit (`504
+upstream_timeout`) or that crashed (`502 upstream_error`) ends there: later polls get `404`. Any
+other backend failure on a poll leaves the job running, so a later poll can still collect it.
 
 ## `GET /v1/health`
 
@@ -140,6 +142,7 @@ Every non-2xx response has this body:
 | 429 | `global_budget_exhausted` | The service's daily GPU-second budget is spent |
 | 500 | `misconfigured` | The gateway is missing a secret or has an invalid setting |
 | 500 | `internal` | An unexpected failure |
+| 500 | `job_failed` | From the Modal backend only: the job crashed and will never answer. The gateway ends the job and answers `502 upstream_error` |
 | 502 | `upstream_error` | The backend failed or answered something outside this protocol |
 | 504 | `upstream_timeout` | The backend didn't answer within the gateway's timeout, or the check ran past the backend's own time limit |
 

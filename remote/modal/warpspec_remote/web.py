@@ -28,14 +28,18 @@ class JobTimedOut(Exception):
     """The job ran past the backend's own time limit, so how much it used is unknown"""
 
 
+class JobFailed(Exception):
+    """The job crashed and will never answer, so how much it used is unknown"""
+
+
 class Backend(Protocol):
     def submit(self, req: CheckRequest) -> str:
         """Starts a check and returns its job id"""
         ...
 
     def result(self, job_id: str, timeout_s: float) -> CheckResponse | None:
-        """The finished check, or None if it is still running after `timeout_s`; raises JobNotFound
-        or JobTimedOut"""
+        """The finished check, or None if it is still running after `timeout_s`; raises JobNotFound,
+        JobTimedOut or JobFailed"""
         ...
 
 
@@ -53,6 +57,8 @@ _HTTP_CODES = {
 
 
 _TIMED_OUT = (504, "upstream_timeout", "the check ran past the backend's time limit")
+# a distinct code, so the gateway can tell a job that is gone from a backend that failed to answer
+_FAILED = (500, "job_failed", "the check failed on the backend")
 
 
 def _pending(job_id: str, poll_after_ms: int) -> JSONResponse:
@@ -122,6 +128,8 @@ def create_app(
             done = await run_in_threadpool(backend.result, job_id, sync_wait_s)
         except JobTimedOut:
             return _err(*_TIMED_OUT)
+        except JobFailed:
+            return _err(*_FAILED)
         return JSONResponse(done.wire()) if done is not None else _pending(job_id, poll_after_ms)
 
     @app.get("/v1/jobs/{job_id}")
@@ -136,6 +144,8 @@ def create_app(
             return _err(404, "not_found", "no such job")
         except JobTimedOut:
             return _err(*_TIMED_OUT)
+        except JobFailed:
+            return _err(*_FAILED)
         return JSONResponse(done.wire()) if done is not None else _pending(job_id, poll_after_ms)
 
     return app

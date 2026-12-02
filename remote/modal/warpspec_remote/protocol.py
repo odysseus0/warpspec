@@ -13,6 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_
 PROTOCOL_VERSION = 1
 MAX_BODY_BYTES = 512 * 1024
 MAX_FILES = 64
+MAX_NOTES = 64
+MAX_NOTE_CHARS = 1000
 JOB_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _MODULE_RE = re.compile(r"[A-Za-z0-9_]{1,64}")
 _FILE_RE = re.compile(r"([A-Za-z0-9_]{1,64})\.(tla|cfg)")
@@ -98,6 +100,8 @@ class CheckResponse(BaseModel):
     gpu_model: str | None = None
     invariant_name: str | None = None
     error: str | None = None
+    # the generator's notes, such as ASSUMEs it could not evaluate; empty when it never ran
+    notes: Annotated[list[Annotated[str, Field(max_length=MAX_NOTE_CHARS)]], Field(max_length=MAX_NOTES)] = []
 
     @model_validator(mode="after")
     def _consistent(self) -> CheckResponse:
@@ -118,6 +122,9 @@ class CheckResponse(BaseModel):
         for k in ("invariant_name", "error"):
             if d[k] is None:
                 del d[k]
+        # clients from before `notes` read its absence as no notes
+        if not d["notes"]:
+            del d["notes"]
         return d
 
 

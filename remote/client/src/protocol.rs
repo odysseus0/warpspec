@@ -20,6 +20,10 @@ pub const MAX_FILES: usize = 64;
 pub const MAX_NAME_LEN: usize = 64;
 /// The longest job id, in bytes
 pub const MAX_JOB_ID_LEN: usize = 128;
+/// Most notes a response carries
+pub const MAX_NOTES: usize = 64;
+/// Longest note in characters
+pub const MAX_NOTE_CHARS: usize = 1000;
 
 /// A protocol rule that a value breaks
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -55,6 +59,10 @@ pub enum ProtocolError {
         status: &'static str,
         field: &'static str,
     },
+    #[error("the response has {0} notes; at most 64 are allowed")]
+    TooManyNotes(usize),
+    #[error("a note is {0} characters; at most 1000 are allowed")]
+    NoteTooLong(usize),
 }
 
 /// A TLA+ module name the protocol allows: 1 to 64 of `[A-Za-z0-9_]` with at least one letter
@@ -456,6 +464,9 @@ pub struct CheckResponse {
     pub gpu_model: Option<String>,
     /// Reserved for counterexample traces
     pub trace: Option<Vec<String>>,
+    /// The generator's notes, as it printed them after `note: `: ASSUMEs it could not evaluate,
+    /// PROPERTY entries `--skip-liveness` left unchecked, and the like
+    pub notes: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -498,6 +509,8 @@ struct WireCheckResponse {
     error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trace: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
 }
 
 impl TryFrom<WireCheckResponse> for CheckResponse {
@@ -556,6 +569,14 @@ impl TryFrom<WireCheckResponse> for CheckResponse {
             !matches!(w.status, WireStatus::Error | WireStatus::Unsupported) && w.error.is_some(),
             "error",
         )?;
+        if w.notes.len() > MAX_NOTES {
+            return Err(ProtocolError::TooManyNotes(w.notes.len()));
+        }
+        if let Some(n) = w.notes.iter().map(|n| n.chars().count()).max()
+            && n > MAX_NOTE_CHARS
+        {
+            return Err(ProtocolError::NoteTooLong(n));
+        }
         Ok(Self {
             job_id: w.job_id,
             outcome,
@@ -567,6 +588,7 @@ impl TryFrom<WireCheckResponse> for CheckResponse {
             cached: w.cached,
             gpu_model: w.gpu_model,
             trace: w.trace,
+            notes: w.notes,
         })
     }
 }
@@ -597,6 +619,7 @@ impl From<CheckResponse> for WireCheckResponse {
             invariant_name,
             error,
             trace: r.trace,
+            notes: r.notes,
         }
     }
 }

@@ -17,6 +17,7 @@ use warpspec_remote_client::{
 };
 
 use crate::check::Inputs;
+use crate::generator::sort_notes;
 use crate::outcome::{Stats, Stop, StopKind, Verdict, parse_generator_failure, remote_run_error};
 use crate::report::{Draft, Report};
 
@@ -73,14 +74,10 @@ fn run_into(check: &RemoteCheck, draft: &mut Draft) -> Result<Verdict, Stop> {
 
     let config = config(check.url.as_deref())?;
     let options = options(check)?;
-    let req =
-        bundle(&inputs.spec, Some(&inputs.cfg), options).map_err(|e| usage(format!("{e:#}")))?;
-    if check.skip_liveness {
-        draft.notes.push(
-            "safety only: the remote service did not check the config's PROPERTY entries (--skip-liveness)"
-                .to_string(),
-        );
-    }
+    // a config found beside the spec goes through the bundler's own lookup, which refuses one that
+    // resolves outside the spec's directory; only a config the user named may live elsewhere
+    let cfg = check.cfg.as_ref().map(|_| inputs.cfg.as_path());
+    let req = bundle(&inputs.spec, cfg, options).map_err(|e| usage(format!("{e:#}")))?;
     if check.progress {
         eprintln!(
             "warpspec: sending {} files ({} bytes) to {}",
@@ -94,7 +91,7 @@ fn run_into(check: &RemoteCheck, draft: &mut Draft) -> Result<Verdict, Stop> {
     draft.runner = serde_json::to_value(&resp).ok();
     record(&resp, draft);
     if check.progress {
-        for n in &draft.notes {
+        for n in draft.notes.iter().chain(&draft.unchecked_assumptions) {
             eprintln!("warpspec: note: {n}");
         }
     }
@@ -189,6 +186,11 @@ fn refused(e: color_eyre::eyre::Report) -> Stop {
 
 /// What the service reported besides the verdict
 fn record(resp: &CheckResponse, draft: &mut Draft) {
+    // the generator's notes, sorted as a local check sorts them, so the report names the ASSUMEs
+    // and PROPERTY entries the remote check left unchecked
+    let (unchecked, notes) = sort_notes(resp.notes.iter().cloned());
+    draft.unchecked_assumptions = unchecked;
+    draft.notes.extend(notes);
     if let Some(gpu) = &resp.gpu_model {
         draft.device = Some(format!("{gpu} (remote)"));
     }
