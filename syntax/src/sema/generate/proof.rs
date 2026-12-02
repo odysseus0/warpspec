@@ -148,7 +148,7 @@ impl Generator<'_> {
             NewKind::Action => (kind::NEW_ACTION, levels::ACTION),
             NewKind::Temporal => (kind::NEW_TEMPORAL, levels::TEMPORAL),
         };
-        let decl = self.build_parameter(&new.decl, decl_kind, level, cm, true);
+        let decl = self.build_parameter(&new.decl, decl_kind, level, true);
         Ok(self.add(Some(new.range), NodeKind::NewSymb(NewSymb { decl, set })))
     }
 
@@ -210,10 +210,7 @@ impl Generator<'_> {
                     }
                     let node = self.add(
                         Some(step.range),
-                        NodeKind::DefStep(DefStep {
-                            step_number: step_num.clone().unwrap_or_else(|| Rc::from("")),
-                            defs: def_nodes,
-                        }),
+                        NodeKind::DefStep(DefStep { defs: def_nodes }),
                     );
                     step_nodes.push(node);
                     Some(node)
@@ -232,7 +229,6 @@ impl Generator<'_> {
                             facts: facts.facts,
                             defs: facts.defs,
                             only: facts.only,
-                            step_name: step_num.clone(),
                         }),
                     );
                     step_nodes.push(node);
@@ -381,7 +377,6 @@ impl Generator<'_> {
                                                 0,
                                                 Some(id.range),
                                                 true,
-                                                Some(cm),
                                             )
                                         })
                                         .collect();
@@ -451,8 +446,6 @@ impl Generator<'_> {
                     let thm = self.add(
                         Some(step.range),
                         NodeKind::Theorem(Theorem {
-                            kind: kind::THEOREM,
-                            module: Some(cm),
                             expr,
                             def: tadn,
                             suffices: is_suffices,

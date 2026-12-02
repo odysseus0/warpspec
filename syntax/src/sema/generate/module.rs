@@ -26,7 +26,6 @@ pub(super) struct ThmDef {
     pub(super) module: Option<NodeId>,
     pub(super) range: Range,
     pub(super) params: Vec<NodeId>,
-    pub(super) instantiated_from: Option<NodeId>,
     pub(super) source: Option<NodeId>,
 }
 
@@ -43,7 +42,6 @@ impl Generator<'_> {
             Some(module.range),
             NodeKind::Module(Module {
                 name: module.name.name.clone(),
-                nesting_level: self.module_nesting_level,
                 ..Module::default()
             }),
         );
@@ -72,7 +70,6 @@ impl Generator<'_> {
                         kind::VARIABLE_DECL,
                         levels::VARIABLE,
                         0,
-                        cm,
                         name.range,
                     );
                     self.add_symbol(name.name.clone(), decl);
@@ -81,7 +78,7 @@ impl Generator<'_> {
             Unit::Constants { decls, range } => {
                 self.check_if_in_recursive_section(*range, "A declaration");
                 for decl in decls {
-                    self.build_parameter(decl, kind::CONSTANT_DECL, levels::CONSTANT, cm, true);
+                    self.build_parameter(decl, kind::CONSTANT_DECL, levels::CONSTANT, true);
                 }
             }
             Unit::Def(def) => {
@@ -125,7 +122,6 @@ impl Generator<'_> {
                         facts: facts.facts,
                         defs: facts.defs,
                         only: facts.only,
-                        step_name: None,
                     }),
                 );
                 self.module_mut(cm).top_level.push(node);
@@ -219,7 +215,6 @@ impl Generator<'_> {
         decl: &Decl,
         decl_kind: i32,
         level: i32,
-        cm: NodeId,
         declare: bool,
     ) -> NodeId {
         let node = self.op_decl(
@@ -227,7 +222,6 @@ impl Generator<'_> {
             decl_kind,
             level,
             decl.arity as i32,
-            cm,
             decl.range,
         );
         if declare {
@@ -269,15 +263,7 @@ impl Generator<'_> {
         self.push_new_context();
         let params: Vec<NodeId> = params
             .iter()
-            .map(|p| {
-                self.formal_param(
-                    p.name.name.clone(),
-                    p.arity as i32,
-                    Some(p.range),
-                    true,
-                    Some(cm),
-                )
-            })
+            .map(|p| self.formal_param(p.name.name.clone(), p.arity as i32, Some(p.range), true))
             .collect();
         let name = def.name.name.clone();
         let mut odn = None;
@@ -372,7 +358,7 @@ impl Generator<'_> {
                 bound
                     .names
                     .iter()
-                    .map(|n| self.formal_param(n.name.clone(), 0, Some(n.range), true, Some(cm)))
+                    .map(|n| self.formal_param(n.name.clone(), 0, Some(n.range), true))
                     .collect(),
             );
         }
@@ -392,8 +378,7 @@ impl Generator<'_> {
         let quants = self.process_quant_bound_args(bounds, cm)?;
         let name = def.name.name.clone();
         let symbol = self.resolve_symbol(&name);
-        let fcn_decl =
-            self.formal_param(name.clone(), 0, Some(def.range), symbol.is_none(), Some(cm));
+        let fcn_decl = self.formal_param(name.clone(), 0, Some(def.range), symbol.is_none());
         self.pop_context();
         // the function's own name is the one unbounded symbol beside the bound parameters
         let oan = self.appl_bound(
@@ -540,7 +525,7 @@ impl Generator<'_> {
         for decl in decls {
             // SANY gives the declaration nameless placeholder parameters
             let params = (0..decl.arity)
-                .map(|_| self.formal_param(Rc::from(""), 0, None, false, Some(cm)))
+                .map(|_| self.formal_param(Rc::from(""), 0, None, false))
                 .collect();
             self.start_op_def_node(decl.name.name.clone(), decl.range, params, cm);
         }
@@ -664,7 +649,6 @@ impl Generator<'_> {
             module,
             range,
             params,
-            instantiated_from,
             source,
         } = def;
         self.add(
@@ -679,7 +663,6 @@ impl Generator<'_> {
                 labels: None,
                 arity: params.len() as i32,
                 params,
-                instantiated_from,
                 source,
                 local: false,
                 levels: Default::default(),
@@ -741,7 +724,6 @@ impl Generator<'_> {
                     p.arity as i32,
                     Some(p.range),
                     true,
-                    Some(cm),
                 ));
             }
         }
@@ -849,7 +831,6 @@ impl Generator<'_> {
                 module: Some(cm),
                 range: def.range,
                 params: new_params,
-                instantiated_from: Some(instancee),
                 source,
             });
             self.add_symbol(qualified, n);
@@ -964,10 +945,10 @@ impl Generator<'_> {
         match value {
             OpOrExpr::Lambda(lambda) => {
                 let def = self.generate_lambda(lambda, cm)?;
-                Ok(self.op_arg(def, lambda.range, cm))
+                Ok(self.op_arg(def, lambda.range))
             }
             OpOrExpr::Op(ident) => Ok(match self.gen_id(&ident.name, ident.range) {
-                Some(op) => self.op_arg(op, ident.range, cm),
+                Some(op) => self.op_arg(op, ident.range),
                 None => self.nulls().op_arg,
             }),
             OpOrExpr::Expr(expr) => {
@@ -1024,7 +1005,7 @@ impl Generator<'_> {
             {
                 self.appl_checked(symbol, Vec::new(), range)?
             } else {
-                self.op_arg(symbol, range, cm)
+                self.op_arg(symbol, range)
             };
             substs.push(Subst {
                 op: decl,
@@ -1198,7 +1179,6 @@ impl Generator<'_> {
                             module: Some(cm),
                             range,
                             params: old.params.clone(),
-                            instantiated_from: Some(instancee),
                             source,
                         });
                         self.add_symbol(old.name.clone(), n);
@@ -1216,7 +1196,6 @@ impl Generator<'_> {
                         module: Some(cm),
                         range,
                         params: old.params.clone(),
-                        instantiated_from: Some(instancee),
                         source,
                     });
                     self.add_symbol(old.name.clone(), n);
@@ -1232,7 +1211,6 @@ impl Generator<'_> {
                     module: old.originally_defined_in,
                     range,
                     params: old.params.clone(),
-                    instantiated_from: Some(instancee),
                     source,
                 });
                 self.add_symbol(old.name.clone(), n);
@@ -1306,8 +1284,6 @@ impl Generator<'_> {
         let node = self.add(
             Some(theorem.range),
             NodeKind::Theorem(Theorem {
-                kind: kind::THEOREM,
-                module: Some(cm),
                 expr,
                 def: tadn,
                 suffices: false,
@@ -1332,7 +1308,6 @@ impl Generator<'_> {
             module: None,
             range,
             params: Vec::new(),
-            instantiated_from: None,
             source: None,
         })
     }
@@ -1357,7 +1332,6 @@ impl Generator<'_> {
                 module: Some(cm),
                 range,
                 params: Vec::new(),
-                instantiated_from: None,
                 source: None,
             });
             self.add_symbol(name.name.clone(), tadn);
@@ -1369,11 +1343,9 @@ impl Generator<'_> {
         let node = self.add(
             Some(range),
             NodeKind::Assume(Assume {
-                module: Some(cm),
                 expr,
                 def: tadn,
                 // the syntax tree does not record whether the keyword was AXIOM
-                is_axiom: false,
             }),
         );
         if let Some(tadn) = tadn {

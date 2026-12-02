@@ -82,7 +82,6 @@ impl ModuleTable {
                         NodeKind::FormalParam(FormalParam {
                             name: Rc::from(format!("Formal_{i}")),
                             arity: 0,
-                            module: None,
                         }),
                     )
                 })
@@ -120,7 +119,6 @@ impl ModuleTable {
                 kind: 0,
                 name: Rc::from("$$InAssume"),
                 arity: 0,
-                module: None,
             }),
         );
         Self {
@@ -402,7 +400,6 @@ impl<'g> Generator<'g> {
                 op: odn,
                 name: Rc::from("nullOpArg"),
                 arity: -2,
-                module: None,
             }),
         );
         let label = self.graph.add(
@@ -416,7 +413,6 @@ impl<'g> Generator<'g> {
                 labels: None,
                 goal: None,
                 goal_clause: 0,
-                subexpression_of: None,
             }),
         );
         let nulls = Nulls {
@@ -617,18 +613,10 @@ impl<'g> Generator<'g> {
     }
 
     /// The `OpArgNode` constructor
-    fn op_arg(&mut self, op: NodeId, range: Range, module: NodeId) -> NodeId {
+    fn op_arg(&mut self, op: NodeId, range: Range) -> NodeId {
         let name = self.name(op);
         let arity = self.arity(op);
-        self.add(
-            Some(range),
-            NodeKind::OpArg(OpArg {
-                op,
-                name,
-                arity,
-                module: Some(module),
-            }),
-        )
+        self.add(Some(range), NodeKind::OpArg(OpArg { op, name, arity }))
     }
 
     /// The `FormalParamNode` constructor, which declares it when `declare` is set
@@ -638,14 +626,12 @@ impl<'g> Generator<'g> {
         arity: i32,
         range: Option<Range>,
         declare: bool,
-        module: Option<NodeId>,
     ) -> NodeId {
         let node = self.add(
             range,
             NodeKind::FormalParam(FormalParam {
                 name: name.clone(),
                 arity,
-                module,
             }),
         );
         if declare {
@@ -662,7 +648,6 @@ impl<'g> Generator<'g> {
         decl_kind: i32,
         level: i32,
         arity: i32,
-        module: NodeId,
         range: Range,
     ) -> NodeId {
         let node = self.add(
@@ -671,7 +656,6 @@ impl<'g> Generator<'g> {
                 kind: decl_kind,
                 name: name.clone(),
                 arity,
-                module: Some(module),
             }),
         );
         level::init_decl_levels(self.graph, node);

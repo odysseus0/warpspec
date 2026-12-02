@@ -621,11 +621,11 @@ impl Generator<'_> {
                 let name = self.name(pm);
                 let arity = self.arity(pm);
                 let range = self.range_of(pm);
-                let new_pm = self.formal_param(name, arity, range, false, Some(cm));
+                let new_pm = self.formal_param(name, arity, range, false);
                 let arg = if arity == 0 {
                     self.appl_checked(new_pm, Vec::new(), sel.range)?
                 } else {
-                    self.op_arg(new_pm, sel.range, cm)
+                    self.op_arg(new_pm, sel.range)
                 };
                 temp.push(Some(arg));
                 inst.params.push(new_pm);
@@ -652,13 +652,7 @@ impl Generator<'_> {
             }
             if inst.params.len() + subst_in_prefix.len() > 0 {
                 for i in 0..arg_arity {
-                    let p = self.formal_param(
-                        Rc::from(format!("NewParam{i}")),
-                        0,
-                        None,
-                        false,
-                        Some(cm),
-                    );
+                    let p = self.formal_param(Rc::from(format!("NewParam{i}")), 0, None, false);
                     inst.params.push(p);
                 }
                 cur = self.appl_checked(arg_op, op_def_arg_array.clone(), sel.range)?;
@@ -718,7 +712,7 @@ impl Generator<'_> {
         ) && !matches!(self.graph[cur].kind, NodeKind::OpAppl(_))
         {
             if expected_arity > 0 {
-                return Ok(self.op_arg(cur, sel.range, cm));
+                return Ok(self.op_arg(cur, sel.range));
             }
             let oan = self.appl_checked(cur, op_def_arg_array, sel.range)?;
             self.set_subexpression_of(oan, sub_expr_of);
@@ -786,7 +780,7 @@ impl Generator<'_> {
                 );
             }
             let lambda = new_lambda.expect("parameters make a LAMBDA");
-            return Ok(self.op_arg(lambda, sel.range, cm));
+            return Ok(self.op_arg(lambda, sel.range));
         }
         if inst.params.len() != inst.args.len() {
             return self.sel_fail(

@@ -46,7 +46,6 @@ impl Builder {
                         NodeKind::FormalParam(FormalParam {
                             name: format!("Formal_{i}").into(),
                             arity: 0,
-                            module: None,
                         }),
                     )
                 })
@@ -100,7 +99,6 @@ impl Builder {
             kind: decl_kind,
             name: name.into(),
             arity: 0,
-            module: None,
         }));
         init_decl_levels(&mut self.g, id);
         id
@@ -110,7 +108,6 @@ impl Builder {
         self.add(NodeKind::FormalParam(FormalParam {
             name: name.into(),
             arity: 0,
-            module: None,
         }))
     }
 
@@ -389,10 +386,8 @@ fn assumption_with_a_variable_is_an_error() {
     let one = b.numeral("1");
     let eq = b.builtin("=", &[x_ref, one]);
     let assume = b.add(NodeKind::Assume(Assume {
-        module: None,
         expr: eq,
         def: None,
-        is_axiom: false,
     }));
     let module = b.module(Module {
         variable_decls: vec![x],

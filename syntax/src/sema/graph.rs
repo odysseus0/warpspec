@@ -43,16 +43,6 @@ impl Graph {
         id
     }
 
-    /// The number of nodes
-    pub fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
-    /// Whether the graph has no nodes
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
-    }
-
     /// The ids of all nodes, in creation order
     pub fn ids(&self) -> impl Iterator<Item = NodeId> + use<> {
         (0..self.nodes.len() as u32).map(NodeId)
@@ -121,7 +111,6 @@ pub mod kind {
     pub const HIDE: i32 = 32;
     pub const LEAF_PROOF: i32 = 33;
     pub const NON_LEAF_PROOF: i32 = 34;
-    pub const QED_STEP: i32 = 35;
     pub const DEF_STEP: i32 = 36;
     pub const NUMBERED_PROOF_STEP: i32 = 37;
 }
@@ -220,7 +209,7 @@ impl Node {
             NodeKind::Label(_) => kind::LABEL,
             NodeKind::Instance(_) => kind::INSTANCE,
             NodeKind::Assume(_) => kind::ASSUME,
-            NodeKind::Theorem(t) => t.kind,
+            NodeKind::Theorem(_) => kind::THEOREM,
             NodeKind::AssumeProve(_) => kind::ASSUME_PROVE,
             NodeKind::NewSymb(_) => kind::NEW_SYMB,
             NodeKind::LeafProof(_) => kind::LEAF_PROOF,
@@ -329,8 +318,6 @@ pub struct OpDecl {
     pub kind: i32,
     pub name: Rc<str>,
     pub arity: i32,
-    /// The module that declares it
-    pub module: Option<NodeId>,
 }
 
 /// `FormalParamNode`
@@ -338,8 +325,6 @@ pub struct OpDecl {
 pub struct FormalParam {
     pub name: Rc<str>,
     pub arity: i32,
-    /// `moduleNode`
-    pub module: Option<NodeId>,
 }
 
 /// `ModuleNode`
@@ -369,8 +354,6 @@ pub struct Module {
     pub theorems: Vec<NodeId>,
     /// `getTopLevel()`: the module's own units in order
     pub top_level: Vec<NodeId>,
-    /// `nestingLevel`
-    pub nesting_level: i32,
     /// `isInstantiated`
     pub is_instantiated: bool,
     /// `isStandard`
@@ -400,8 +383,6 @@ pub struct ThmOrAssumpDef {
     pub labels: Option<BTreeMap<Rc<str>, NodeId>>,
     pub arity: i32,
     pub params: Vec<NodeId>,
-    /// `instantiatedFrom`
-    pub instantiated_from: Option<NodeId>,
     /// `source`, `None` when it is its own source
     pub source: Option<NodeId>,
     pub local: bool,
@@ -493,8 +474,6 @@ pub struct OpArg {
     pub op: NodeId,
     pub name: Rc<str>,
     pub arity: i32,
-    /// `mn`
-    pub module: Option<NodeId>,
 }
 
 /// `LabelNode`
@@ -511,7 +490,6 @@ pub struct Label {
     pub goal: Option<NodeId>,
     /// `goalClause`
     pub goal_clause: i32,
-    pub subexpression_of: Option<NodeId>,
 }
 
 /// `InstanceNode`
@@ -531,22 +509,15 @@ pub struct Instance {
 /// `AssumeNode`
 #[derive(Clone, Debug)]
 pub struct Assume {
-    pub module: Option<NodeId>,
     /// `assumeExpr`
     pub expr: NodeId,
     /// `def`: the `ThmOrAssumpDefNode` of a named assumption
     pub def: Option<NodeId>,
-    /// `isAxiom`
-    pub is_axiom: bool,
 }
 
 /// `TheoremNode`
 #[derive(Clone, Debug)]
 pub struct Theorem {
-    /// [`kind::THEOREM`], or a proof step's kind ([`kind::NUMBERED_PROOF_STEP`],
-    /// [`kind::QED_STEP`])
-    pub kind: i32,
-    pub module: Option<NodeId>,
     /// `theoremExprOrAssumeProve`
     pub expr: NodeId,
     pub def: Option<NodeId>,
@@ -603,8 +574,6 @@ pub struct NonLeafProof {
 /// `DefStepNode`
 #[derive(Clone, Debug)]
 pub struct DefStep {
-    /// The step's number, empty for an unnumbered step (SANY's `null`)
-    pub step_number: Rc<str>,
     pub defs: Vec<NodeId>,
 }
 
@@ -617,7 +586,6 @@ pub struct UseOrHide {
     pub defs: Vec<NodeId>,
     /// `isOnly`
     pub only: bool,
-    pub step_name: Option<Rc<str>>,
 }
 
 /// `ParamAndPosition`: argument `position` of operator parameter `param`

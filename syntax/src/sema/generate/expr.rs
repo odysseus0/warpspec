@@ -382,9 +382,7 @@ impl Generator<'_> {
                 let params: Vec<NodeId> = if tuple {
                     names
                         .iter()
-                        .map(|n| {
-                            self.formal_param(n.name.clone(), 0, Some(n.range), true, Some(cm))
-                        })
+                        .map(|n| self.formal_param(n.name.clone(), 0, Some(n.range), true))
                         .collect()
                 } else {
                     // SANY locates the bound name at the CHOOSE keyword
@@ -394,7 +392,7 @@ impl Generator<'_> {
                         end_line: range.begin_line,
                         end_col: range.begin_col + 5,
                     };
-                    vec![self.formal_param(names[0].name.clone(), 0, Some(keyword), true, Some(cm))]
+                    vec![self.formal_param(names[0].name.clone(), 0, Some(keyword), true)]
                 };
                 self.push_formal_params(params.clone());
                 let body = self.generate_expression(body, cm)?;
@@ -411,7 +409,7 @@ impl Generator<'_> {
                 let set = self.or_null(set);
                 let params: Vec<NodeId> = names
                     .iter()
-                    .map(|n| self.formal_param(n.name.clone(), 0, Some(n.range), true, Some(cm)))
+                    .map(|n| self.formal_param(n.name.clone(), 0, Some(n.range), true))
                     .collect();
                 self.push_formal_params(params.clone());
                 let body = self.generate_expression(body, cm)?;
@@ -440,7 +438,7 @@ impl Generator<'_> {
         self.push_new_context();
         let params: Vec<NodeId> = names
             .iter()
-            .map(|n| self.formal_param(n.name.clone(), 0, Some(n.range), true, Some(cm)))
+            .map(|n| self.formal_param(n.name.clone(), 0, Some(n.range), true))
             .collect();
         self.push_formal_params(params.clone());
         let body = self.generate_expression(body, cm)?;
@@ -463,7 +461,7 @@ impl Generator<'_> {
         let params: Vec<NodeId> = bound
             .names
             .iter()
-            .map(|n| self.formal_param(n.name.clone(), 0, Some(n.range), true, Some(cm)))
+            .map(|n| self.formal_param(n.name.clone(), 0, Some(n.range), true))
             .collect();
         self.push_formal_params(params.clone());
         let pred = self.generate_expression(pred, cm)?;
@@ -620,7 +618,7 @@ impl Generator<'_> {
                 let def = self.generate_lambda(lambda, cm)?;
                 let arity = self.arity(def);
                 if arity == expected {
-                    self.op_arg(def, lambda.range, cm)
+                    self.op_arg(def, lambda.range)
                 } else {
                     self.error(
                         Some(main_range),
@@ -637,7 +635,7 @@ impl Generator<'_> {
                 };
                 let arity = self.arity(op);
                 if arity == expected {
-                    self.op_arg(op, ident.range, cm)
+                    self.op_arg(op, ident.range)
                 } else {
                     self.error(
                         Some(main_range),
@@ -673,7 +671,7 @@ impl Generator<'_> {
         let params: Vec<NodeId> = lambda
             .params
             .iter()
-            .map(|n| self.formal_param(n.name.clone(), 0, Some(n.range), true, Some(cm)))
+            .map(|n| self.formal_param(n.name.clone(), 0, Some(n.range), true))
             .collect();
         self.push_formal_params(params.clone());
         let body = self.generate_expression(&lambda.body, cm)?;
@@ -751,7 +749,6 @@ impl Generator<'_> {
                         0,
                         Some(param.range),
                         false,
-                        Some(cm),
                     ));
                 }
             }
@@ -768,7 +765,6 @@ impl Generator<'_> {
                 labels,
                 goal: self.current_goal,
                 goal_clause: self.current_goal_clause,
-                subexpression_of: None,
             }),
         );
         self.formal_params_equal(&name.name, &label_params, range);
