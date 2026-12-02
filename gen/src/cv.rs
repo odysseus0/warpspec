@@ -13,6 +13,7 @@
 //! values stay in lexicographic order where TLC uses the order it first saw them in, and
 //! values of other different kinds, which TLC stops on comparing, keep a fixed order
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -536,22 +537,70 @@ impl Ord for CV {
 /// The most members two finite sets of one size may have for their order to list them
 const MAX_ORDER_LIST: u128 = 1 << 16;
 
+thread_local! {
+    /// The first pair of sets compared whose order TLC decides but this order cannot
+    /// follow: two of one size too large to list, or one set held in two forms. The
+    /// generator refuses a model once this is set
+    pub static UNDECIDED_ORDER: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Records that `a` and `b` were ordered without TLC's order, keeping the first pair
+fn undecided(a: &CV, b: &CV) {
+    UNDECIDED_ORDER.with(|u| {
+        let mut u = u.borrow_mut();
+        if u.is_none() {
+            let short = |v: &CV| {
+                let s = v.to_string();
+                match s.char_indices().nth(120) {
+                    Some((i, _)) => format!("{}...", &s[..i]),
+                    None => s,
+                }
+            };
+            *u = Some(format!("{} and {}", short(a), short(b)));
+        }
+    });
+}
+
+/// The members of a finite set of `n` members in order, when few enough to list
+fn listing(s: &CV, n: u128) -> Option<Vec<CV>> {
+    match s {
+        CV::Set(xs) => Some(xs.clone()),
+        _ if n <= MAX_ORDER_LIST => s.elems().ok(),
+        _ => None,
+    }
+}
+
 /// Two finite sets, either listed or described, in TLC's order: by size, then member by
-/// member in order. Sets of one size too large to list fall back to their descriptions,
-/// and so do two descriptions of one set, so the order stays total
+/// member in order. The order is total on the key (size, listed before unlisted, members,
+/// form), so sorting stays consistent; where that key departs from TLC, between sets of
+/// one size that cannot both be listed or one set held in two forms, the pair is recorded
+/// in `UNDECIDED_ORDER`
 fn cmp_sets(a: &CV, b: &CV) -> Ordering {
     let (x, y) = (a.count().unwrap(), b.count().unwrap());
     x.cmp(&y).then_with(|| {
-        let members = match (x <= MAX_ORDER_LIST, a.elems(), b.elems()) {
-            (true, Ok(p), Ok(q)) => p.cmp(&q),
-            _ => Ordering::Equal,
-        };
-        members.then_with(|| match (a, b) {
+        if a == b {
+            return Ordering::Equal;
+        }
+        let form = || match (a, b) {
             (CV::Set(p), CV::Set(q)) => p.cmp(q),
             (CV::Sym(p), CV::Sym(q)) => p.cmp(q),
             (CV::Set(_), _) => Ordering::Less,
             _ => Ordering::Greater,
-        })
+        };
+        // decided when both list and their members differ, as equal members are one set
+        let (o, decided) = match (listing(a, x), listing(b, y)) {
+            (Some(p), Some(q)) => {
+                let o = p.cmp(&q);
+                (o, o.is_ne())
+            }
+            (Some(_), None) => (Ordering::Less, false),
+            (None, Some(_)) => (Ordering::Greater, false),
+            (None, None) => (Ordering::Equal, false),
+        };
+        if !decided {
+            undecided(a, b);
+        }
+        o.then_with(form)
     })
 }
 
