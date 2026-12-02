@@ -56,6 +56,7 @@ Constants and constant-level definitions are folded at generation time (`gen/src
 - integers carry an interval through arithmetic, IF arms, `Len` and `Cardinality`, so comparisons the interval decides fold away
 - sets whose members are known only at run time become bitsets over a universe built from every value the operands may take
 - Cartesian products, function sets, record sets and `SUBSET` of a runtime set stay as descriptions, enumerated only when a membership test or a quantifier needs them (at most 2^16 members)
+- a constant filter `{E \in SUBSET Y : \A e \in E : P(e)}` whose predicate reads only members of `E` becomes `SUBSET {e \in Y : P(e)}`, so it stays a description when `SUBSET Y` is too large to enumerate
 - a function `[j \in 1..n |-> e]` with `n` a runtime integer becomes a packed sequence of `max(n, 0)` elements, each evaluated with its checks guarded by `j <= n`; it is stored, compared or selected against sequences of another element type element by element
 - a RECURSIVE operator or recursive function whose argument is small and runtime-valued is split into at most 256 constant cases, each unrolled at generation time
 - a LET definition, operator argument, zero-arity definition or call with constant arguments is staged once per branch and reused at every later reference (call by need), together with the checks its staging raised

@@ -430,6 +430,14 @@ pub fn mask(width: u32) -> u64 {
     }
 }
 
+/// Whether `a` names `n` anywhere, bound or free
+fn mentions(a: &Ast, n: &str) -> bool {
+    matches!(a, Ast::Ident(x) | Ast::Apply(x, _) if x == n)
+        || tla_mc::compile::children(a)
+            .into_iter()
+            .any(|c| mentions(c, n))
+}
+
 fn bv(v: &V) -> R<String> {
     match v {
         V::C(CV::Bool(b)) => Ok(b.to_string()),
@@ -5006,6 +5014,53 @@ impl<'a> Gen<'a> {
         acc.ok_or("application of an empty function".into())
     }
 
+    /// `{E \in SUBSET Y : \A e \in E : P}`, where P does not name E, as `SUBSET {e \in Y : P}`:
+    /// a subset of Y has only members satisfying P exactly when it is a subset of the members of
+    /// Y that do, and TLC evaluates P on every member of Y either way, through the singletons.
+    /// Taken only when Y is a constant set whose SUBSET is too large to list, which the filter
+    /// would otherwise enumerate, and P is constant on it
+    fn subset_filter(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        b: &'a Bound,
+        pred: &'a Ast,
+    ) -> R<Option<V>> {
+        let ([set_name], false) = (b.names.as_slice(), b.tuple) else {
+            return Ok(None);
+        };
+        let (Ast::Prefix("SUBSET", y), Ast::Quant(true, qs, body)) = (&b.set, pred) else {
+            return Ok(None);
+        };
+        let [q] = qs.as_slice() else {
+            return Ok(None);
+        };
+        let ([elem], false, Ast::Ident(over)) = (q.names.as_slice(), q.tuple, &q.set) else {
+            return Ok(None);
+        };
+        if over != set_name || elem == set_name || mentions(body, set_name) {
+            return Ok(None);
+        }
+        let V::C(base) = self.ev(cx, env, y)? else {
+            return Ok(None);
+        };
+        if base.elems().is_err() || CV::Sym(Box::new(Sym::Subset(base))).elems().is_ok() {
+            return Ok(None);
+        }
+        let members: &'a Ast = Box::leak(Box::new(Ast::SetFilter(
+            Box::new(Bound {
+                names: vec![elem.clone()],
+                tuple: false,
+                set: (**y).clone(),
+            }),
+            body.clone(),
+        )));
+        Ok(match self.ev(cx, env, members)? {
+            V::C(c @ CV::Set(_)) => Some(V::C(CV::Sym(Box::new(Sym::Subset(c))))),
+            _ => None,
+        })
+    }
+
     /// Raises TLC's error for a runtime argument outside a function's domain `dom`: a range
     /// test for an integer over a contiguous integer domain, one bitmask test for an enum,
     /// else a test per value the argument can take outside the domain
@@ -5863,6 +5918,9 @@ impl<'a> Gen<'a> {
                 norm(V::Elems(vs))
             }
             Ast::SetFilter(b, pred) => {
+                if let Some(v) = self.subset_filter(cx, env, b, pred)? {
+                    return Ok(v);
+                }
                 let s = self.ev(cx, env, &b.set)?;
                 let mut picked = Vec::new();
                 for (e2, g, _) in self.bindings(cx, env, std::slice::from_ref(&**b))? {

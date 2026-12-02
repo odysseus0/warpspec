@@ -718,6 +718,18 @@
           "stateDepth": 4
         }
       ]
+    },
+    {
+      "path": "specs/regress/SubsetFilter.tla",
+      "models": [
+        {
+          "path": "specs/regress/SubsetFilter.cfg",
+          "result": "success",
+          "distinctStates": 8,
+          "totalStates": 20,
+          "stateDepth": 1
+        }
+      ]
     }
   ]
 }

@@ -1998,6 +1998,26 @@ mod tests {
         }
     }
 
+    /// `{E \in SUBSET Y : \A e \in E : P}` becomes `SUBSET {e \in Y : P}` only when P cannot
+    /// read E, so a predicate on the whole subset still has to enumerate it
+    #[test]
+    fn subset_filter_reads_only_members() {
+        let cfg = "INIT Init\nNEXT Next\n";
+        let main = |pred: &str| {
+            format!(
+                "EXTENDS Naturals\nVARIABLE s\nInit == s \\in {{E \\in SUBSET (1..21) : \\A e \\in E : {pred}}}\nNext == s' = s"
+            )
+        };
+        compile_main("subsetmembers", &[("Main", &main("e % 7 = 0"))], cfg)
+            .expect("a predicate on members is SUBSET of the members that satisfy it");
+        let err = compile_main("subsetwhole", &[("Main", &main("e \\in E"))], cfg)
+            .expect_err("a predicate reading the subset is not rewritten");
+        assert!(
+            format!("{err:?}").contains("too large to enumerate"),
+            "{err:?}"
+        );
+    }
+
     /// CommunityModules and TLCExt load from the generator itself when no --lib is given, and
     /// a module of the same name in the spec's directory replaces the built-in one
     #[test]
