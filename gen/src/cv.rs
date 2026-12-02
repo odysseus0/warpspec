@@ -8,9 +8,10 @@
 //! Values are ordered as TLC orders them, which decides `CHOOSE` and the order sets are
 //! listed and ranged over: tuples, records, functions and sets by size first, then
 //! element by element (a record's names before its values, a function's domain before
-//! its values), and a tuple against a function as two functions. Strings and record
-//! names stay in lexicographic order where TLC uses the order it first saw them in, and
-//! values of different kinds keep a fixed order of kinds
+//! its values), and tuples, records and functions against each other as functions. An
+//! untyped model value comes before any other value. Strings, record names and model
+//! values stay in lexicographic order where TLC uses the order it first saw them in, and
+//! values of other different kinds, which TLC stops on comparing, keep a fixed order
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -61,18 +62,27 @@ pub fn eval_error(m: String) -> String {
 }
 
 impl CV {
-    /// The rank of a value's kind, which orders values of different kinds; tuples and
-    /// functions share one, since TLC compares them as functions
+    /// The rank of a value's kind, which orders values of different kinds: an untyped model
+    /// value first, as TLC orders it before any other value, and tuples, records and
+    /// functions as one kind, since TLC compares them as functions
     fn kind(&self) -> u8 {
         match self {
-            CV::Bool(_) => 0,
-            CV::Int(_) => 1,
-            CV::Str(_) => 2,
-            CV::Model(_) => 3,
-            CV::Tup(_) | CV::Fun(_) => 4,
-            CV::Rec(_) => 5,
-            CV::Set(_) => 6,
-            CV::Sym(_) => 7,
+            CV::Model(_) => 0,
+            CV::Bool(_) => 1,
+            CV::Int(_) => 2,
+            CV::Str(_) => 3,
+            CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => 4,
+            CV::Set(_) => 5,
+            CV::Sym(_) => 6,
+        }
+    }
+
+    /// Which representation of a function a value is, to break a tie between two of them
+    fn fun_form(&self) -> u8 {
+        match self {
+            CV::Tup(_) => 0,
+            CV::Rec(_) => 1,
+            _ => 2,
         }
     }
 
@@ -482,16 +492,19 @@ impl Ord for CV {
                 |i| a[i].0.cmp(&b[i].0),
                 |i| a[i].1.cmp(&b[i].1),
             ),
-            // a tuple's graph never equals a function's, as a function on 1..n is a tuple,
-            // but the tie still breaks one way so that the order stays total
-            (CV::Tup(a), CV::Fun(b)) => cmp_fun(
-                a.len(),
-                b.len(),
-                |i| CV::Int(i as i64 + 1).cmp(&b[i].0),
-                |i| a[i].cmp(&b[i].1),
-            )
-            .then(Ordering::Less),
-            (CV::Fun(_), CV::Tup(_)) => o.cmp(self).reverse(),
+            // a tuple, record and function compare as functions, by their graphs; two
+            // representations never hold one graph, as a function on 1..n is a tuple and one
+            // on strings a record, but the tie still breaks one way so the order stays total
+            (CV::Tup(_) | CV::Rec(_) | CV::Fun(_), CV::Tup(_) | CV::Rec(_) | CV::Fun(_)) => {
+                let (a, b) = (self.graph().unwrap(), o.graph().unwrap());
+                cmp_fun(
+                    a.len(),
+                    b.len(),
+                    |i| a[i].0.cmp(&b[i].0),
+                    |i| a[i].1.cmp(&b[i].1),
+                )
+                .then_with(|| self.fun_form().cmp(&o.fun_form()))
+            }
             (CV::Sym(a), CV::Sym(b)) => a.cmp(b),
             _ => self.kind().cmp(&o.kind()),
         }
