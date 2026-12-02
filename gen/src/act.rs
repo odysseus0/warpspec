@@ -10,7 +10,7 @@
 
 use crate::cv::{CV, EVAL_ERROR, R};
 use crate::stage::{
-    Bind, Cx, Env, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Gen, Kind, Level, SetX, V, bind,
+    Bind, Cx, Env, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Fresh, Gen, Kind, Level, SetX, V, bind,
     is_fresh, lookup,
 };
 use std::rc::Rc;
@@ -110,17 +110,25 @@ impl<'a> Gen<'a> {
     /// operator parameter that was passed one, and through the substitution of a variable of a
     /// parameterized instance
     fn target(&self, br: &Cx, env: &Env<'a>, lhs: &'a Ast) -> Option<String> {
-        self.target_at(br, env, lhs, false)
+        self.target_at(br.init, &br.fresh, env, lhs, false)
     }
 
-    /// `target` for `lhs`, which sits under a prime when `primed`
-    fn target_at(&self, br: &Cx, env: &Env<'a>, lhs: &'a Ast, primed: bool) -> Option<String> {
+    /// `target` for `lhs`, which sits under a prime when `primed`, with the fresh variables
+    /// `fresh` (`Cx::fresh`)
+    fn target_at(
+        &self,
+        init: bool,
+        fresh: &Fresh,
+        env: &Env<'a>,
+        lhs: &'a Ast,
+        primed: bool,
+    ) -> Option<String> {
         match lhs {
-            Ast::Prime(x) if !br.init && !primed => self.target_at(br, env, x, true),
+            Ast::Prime(x) if !init && !primed => self.target_at(init, fresh, env, x, true),
             Ast::Ident(v) if primed && self.is_var(v) && lookup(env, v).is_none() => {
                 Some(v.clone())
             }
-            Ast::Ident(v) if primed && is_fresh(&br.fresh, v) && lookup(env, v).is_none() => {
+            Ast::Ident(v) if primed && is_fresh(fresh, v) && lookup(env, v).is_none() => {
                 Some(v.clone())
             }
             Ast::Ident(n) => match lookup(env, n) {
@@ -129,23 +137,23 @@ impl<'a> Gen<'a> {
                     if !primed || matches!(a, Ast::Ident(_) | Ast::Apply(..)) =>
                 {
                     let e2 = e2.clone();
-                    self.target_at(br, &e2, a, primed)
+                    self.target_at(init, &self.narrowed(fresh, a), &e2, a, primed)
                 }
                 Some(_) => None,
-                None if !primed && br.init && self.is_var(n) => Some(n.clone()),
+                None if !primed && init && self.is_var(n) => Some(n.clone()),
                 None => self
                     .alias(n)
-                    .and_then(|a| self.target_at(br, &None, a, primed)),
+                    .and_then(|a| self.target_at(init, fresh, &None, a, primed)),
             },
             // `P!__sub_v(k)` for `P(k) == INSTANCE M WITH v <- e`: the variable e names with the
             // instance's arguments; under ENABLED such a v is refused when primed (`Cx::fresh`)
             Ast::Apply(n, args)
-                if !is_fresh(&br.fresh, n)
+                if !is_fresh(fresh, n)
                     && self.abstract_vars.contains(n)
                     && lookup(env, n).is_none() =>
             {
                 let (body, e) = self.user_call(env, n, args).ok()??;
-                self.target_at(br, &e, body, primed)
+                self.target_at(init, fresh, &e, body, primed)
             }
             _ => None,
         }
@@ -285,6 +293,21 @@ impl<'a> Gen<'a> {
         let e2 = bind(env, name, Bind::Val(value));
         Ok(Some((b0, e2)))
     }
+    /// `enumerate` for `e`, code a call or an argument enters, with the branch's fresh
+    /// variables narrowed to those that still enclose it (`Gen::narrowed`)
+    fn enumerate_in(&self, e: &'a Ast, env: &Env<'a>, mut br: Cx) -> R<Vec<Cx>> {
+        if br.fresh.is_none() {
+            return self.enumerate(e, env, br);
+        }
+        let was = br.fresh.clone();
+        br.fresh = self.narrowed(&was, e);
+        let mut out = self.enumerate(e, env, br)?;
+        for b in &mut out {
+            b.fresh = was.clone();
+        }
+        Ok(out)
+    }
+
     pub fn enumerate(&self, e: &'a Ast, env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
         // in Init an unprimed `x \in S` assigns, so only Next folds primeless forks
         if !br.init
@@ -497,14 +520,14 @@ impl<'a> Gen<'a> {
                         b.act.enter(&format!("{n}({})", argl.join(",")));
                     }
                     b.label.push(format!("{n}({})", argl.join(", ")));
-                    self.enumerate(body, &e2, b)
+                    self.enumerate_in(body, &e2, b)
                 }
                 None => self.guard_expr(br, env, e).map(|b| b.into_iter().collect()),
             },
             Ast::Ident(n) => {
                 if let Some(Bind::Lazy(a, e2)) = lookup(env, n) {
                     let e2 = e2.clone();
-                    return self.enumerate(a, &e2, br);
+                    return self.enumerate_in(a, &e2, br);
                 }
                 if lookup(env, n).is_none() && !self.is_var(n) && !self.consts.contains_key(n) {
                     let n2 = self.subst.get(n).map(|s| s.as_str()).unwrap_or(n);

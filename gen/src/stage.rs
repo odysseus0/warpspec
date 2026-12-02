@@ -392,12 +392,10 @@ pub struct Gen<'a> {
     /// The definitions `I!__sub_x` INSTANCE adds for each substituted variable x of a module,
     /// which take a parameterized instance's parameters when x's substitution reads them
     pub abstract_vars: HashSet<String>,
-    /// Each definition INSTANCE produced that an `ENABLED` in it primes variables of its own
-    /// for, and those variables (`Cx::fresh`)
-    pub fresh_sets: HashMap<String, Rc<HashSet<String>>>,
-    /// The operand of each `ENABLED` an instantiated module states, by address, and its fresh
-    /// variables (see `stated_enabled`)
-    pub inst_enabled: HashMap<usize, Rc<HashSet<String>>>,
+    /// Each piece of an instantiated module's code, by address, with the substituted
+    /// variables of the instances that enclose it, which an `ENABLED` it states primes as its
+    /// own (`Cx::fresh`, see `instance_scopes`)
+    pub inst_scope: HashMap<usize, Rc<HashSet<String>>>,
     pub memo: RefCell<HashMap<String, CV>>,
     pub layout: Option<Layout>,
     pub tmp: Cell<usize>,
@@ -3599,7 +3597,15 @@ impl<'a> Gen<'a> {
         if cx.init {
             return f(cx);
         }
-        let key = format!("{key}/{}", cx.primed as u8);
+        // a fresh variable and the one its substitution names read differently
+        let key = match &cx.fresh {
+            Some(f) => {
+                let mut ns: Vec<&str> = f.iter().map(|n| n.as_str()).collect();
+                ns.sort_unstable();
+                format!("{key}/{}/{}", cx.primed as u8, ns.join(","))
+            }
+            None => format!("{key}/{}", cx.primed as u8),
+        };
         if let Some(m) = cx.memo.get(&key).cloned() {
             if m.read_state {
                 self.state_reads.set(self.state_reads.get() + 1);
@@ -3660,7 +3666,7 @@ impl<'a> Gen<'a> {
                 Bind::Val(v) => Ok(v),
                 Bind::Lazy(a, e) => {
                     let key = format!("L{:x}.{}", a as *const Ast as usize, frame_id(&e));
-                    self.memo_ev(cx, key, |cx| self.ev(cx, &e, a))
+                    self.scoped(cx, a, |cx| self.memo_ev(cx, key, |cx| self.ev(cx, &e, a)))
                 }
                 Bind::Op(..) => Err(format!("operator {n} used as a value")),
             };
@@ -4371,7 +4377,7 @@ impl<'a> Gen<'a> {
                 return Err(format!("{n}: calls nest past {MAX_CALL_DEPTH}"));
             }
             self.depth.set(d + 1);
-            let r = self.ev(cx, &e, body);
+            let r = self.scoped(cx, body, |cx| self.ev(cx, &e, body));
             self.depth.set(d);
             return r;
         }
@@ -6138,7 +6144,7 @@ impl<'a> Gen<'a> {
             conds: cx.conds.clone(),
             no_family: true,
             // substitution does not reach the primes of an ENABLED that M states
-            fresh: self.inst_enabled.get(&(a as *const Ast as usize)).cloned(),
+            fresh: self.inst_scope.get(&(a as *const Ast as usize)).cloned(),
             ..Default::default()
         };
         let brs = self.enumerate(a, env, base)?;
@@ -6412,7 +6418,7 @@ impl<'a> Gen<'a> {
                 return Err(format!("{op}: calls nest past {MAX_CALL_DEPTH}"));
             }
             self.depth.set(d + 1);
-            let r = self.ev(cx, &e2, body);
+            let r = self.scoped(cx, body, |cx| self.ev(cx, &e2, body));
             self.depth.set(d);
             return r;
         }
@@ -6575,7 +6581,7 @@ impl<'a> Gen<'a> {
             Ast::Ident(n) => match lookup(env, n) {
                 Some(Bind::Lazy(a, e)) => {
                     let e = e.clone();
-                    self.unchanged_parts(&e, a, fresh, vars, exprs)
+                    self.unchanged_parts(&e, a, &self.narrowed(fresh, a), vars, exprs)
                 }
                 None if is_fresh(fresh, n) => vars.push(n.clone()),
                 None if self
@@ -6598,7 +6604,9 @@ impl<'a> Gen<'a> {
                     && lookup(env, n).is_none() =>
             {
                 match self.user_call(env, n, args) {
-                    Ok(Some((body, e))) => self.unchanged_parts(&e, body, fresh, vars, exprs),
+                    Ok(Some((body, e))) => {
+                        self.unchanged_parts(&e, body, &self.narrowed(fresh, body), vars, exprs)
+                    }
                     _ => exprs.push((x, env.clone())),
                 }
             }
@@ -6637,18 +6645,41 @@ pub fn is_fresh(f: &Fresh, n: &str) -> bool {
     f.as_ref().is_some_and(|s| s.contains(n))
 }
 
-/// The operand of each `ENABLED` in a definition `fresh_sets` names, by address, with that
-/// definition's fresh variables
-pub fn stated_enabled(
+impl Gen<'_> {
+    /// The fresh variables `f` leaves for staging `at`, code an argument or operator closure
+    /// carries from where it was written: an instance that encloses the `ENABLED` but not
+    /// `at` substitutes into `at` before the `ENABLED` sees it, primes included
+    pub fn narrowed(&self, f: &Fresh, at: &Ast) -> Fresh {
+        let f = f.as_ref()?;
+        let s = self.inst_scope.get(&(at as *const Ast as usize))?;
+        if Rc::ptr_eq(f, s) || f.is_subset(s) {
+            return Some(f.clone());
+        }
+        let both: HashSet<String> = f.intersection(s).cloned().collect();
+        (!both.is_empty()).then(|| Rc::new(both))
+    }
+
+    /// Runs `k` with `cx.fresh` narrowed for `at` (see `narrowed`)
+    fn scoped<T>(&self, cx: &mut Cx, at: &Ast, k: impl FnOnce(&mut Cx) -> T) -> T {
+        if cx.fresh.is_none() {
+            return k(cx);
+        }
+        let was = cx.fresh.clone();
+        cx.fresh = self.narrowed(&was, at);
+        let r = k(cx);
+        cx.fresh = was;
+        r
+    }
+}
+
+/// Each node of a definition `fresh_sets` names, by address, with that definition's fresh
+/// variables, so code keeps the scope it was written in wherever it is staged
+pub fn instance_scopes(
     defs: &HashMap<String, &Def>,
     fresh_sets: &HashMap<String, Rc<HashSet<String>>>,
 ) -> HashMap<usize, Rc<HashSet<String>>> {
     fn walk(a: &Ast, set: &Rc<HashSet<String>>, out: &mut HashMap<usize, Rc<HashSet<String>>>) {
-        if let Ast::Temporal("ENABLED", xs) = a
-            && let [x] = xs.as_slice()
-        {
-            out.insert(x as *const Ast as usize, set.clone());
-        }
+        out.insert(a as *const Ast as usize, set.clone());
         tla_mc::compile::children(a)
             .into_iter()
             .for_each(|c| walk(c, set, out));

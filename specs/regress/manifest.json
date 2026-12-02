@@ -798,6 +798,29 @@
           "stateDepth": 2
         }
       ]
+    },
+    {
+      "path": "specs/regress/FairScope.tla",
+      "models": [
+        {
+          "path": "specs/regress/FairScope.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        },
+        {
+          "path": "specs/regress/FairScopeArgs.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        },
+        {
+          "path": "specs/regress/FairScopeOwn.cfg",
+          "result": "liveness failure: Own"
+        }
+      ]
     }
   ]
 }

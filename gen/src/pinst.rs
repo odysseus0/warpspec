@@ -235,26 +235,40 @@ fn applies(a: &Ast, n: &str) -> bool {
             .any(|c| applies(c, n))
 }
 
-/// Refuses an instance that substitutes a variable of `M` by an action or temporal formula,
+/// Refuses a WITH that names something other than a constant or variable of `M`, or one twice,
+/// and an instance that substitutes a variable of `M` by an action or temporal formula,
 /// written in WITH or, when WITH leaves the variable out, the definition of its name in
 /// `outer`, the definitions the instantiating module sees. TLA+ rejects such a module, so
 /// unlike `check_group` this holds whether the instance is used or not
-pub fn check_levels(
+pub fn check_with(
     inst: &Instance,
     group: &[Module],
     outer: &HashMap<&str, &Def>,
+    cdot: bool,
 ) -> Result<(), String> {
     let m = &inst.module;
+    // WITH names each constant or variable of M at most once
+    for (k, (x, _)) in inst.subs.iter().enumerate() {
+        if !group
+            .iter()
+            .any(|g| g.constants.contains(x) || g.variables.contains(x))
+        {
+            return Err(format!(
+                "INSTANCE {m}: WITH {x} <- e names no constant or variable of {m}"
+            ));
+        }
+        if inst.subs[..k].iter().any(|(y, _)| y == x) {
+            return Err(format!("INSTANCE {m}: WITH substitutes {x} twice"));
+        }
+    }
     // a variable stands for a state function, so its substitution cannot prime or be temporal
     let vars: HashSet<&str> = group
         .iter()
         .flat_map(|g| g.variables.iter().map(String::as_str))
         .collect();
-    if let Some((x, _)) = inst
-        .subs
-        .iter()
-        .find(|(x, e)| vars.contains(x.as_str()) && action_level(e, outer, &mut HashSet::new()))
-    {
+    if let Some((x, _)) = inst.subs.iter().find(|(x, e)| {
+        vars.contains(x.as_str()) && action_level(e, outer, cdot, &mut HashSet::new())
+    }) {
         return Err(format!(
             "INSTANCE {m}: WITH {x} <- e substitutes a variable by an action or temporal formula"
         ));
@@ -263,7 +277,7 @@ pub fn check_levels(
     if let Some(v) = vars.iter().find(|v| {
         !inst.subs.iter().any(|(x, _)| x == *v)
             && outer.get(*v).is_some_and(|d| {
-                d.params.is_empty() && action_level(&d.body, outer, &mut HashSet::new())
+                d.params.is_empty() && action_level(&d.body, outer, cdot, &mut HashSet::new())
             })
     }) {
         return Err(format!(
@@ -317,17 +331,24 @@ pub fn check_group(inst: &Instance, group: &[Module]) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether `a` writes a prime, UNCHANGED, or a temporal operator, directly or through the
-/// definitions `defs` it names; `ENABLED` of an action is a state predicate
-fn action_level(a: &Ast, defs: &HashMap<&str, &Def>, seen: &mut HashSet<String>) -> bool {
+/// Whether `a` writes a prime, UNCHANGED, action composition (when a module writes `\cdot`,
+/// read as `act::CDOT`) or a temporal operator, directly or through the definitions `defs` it
+/// names; `ENABLED` of an action is a state predicate
+fn action_level(
+    a: &Ast,
+    defs: &HashMap<&str, &Def>,
+    cdot: bool,
+    seen: &mut HashSet<String>,
+) -> bool {
     match a {
         Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) => return true,
+        Ast::Bin(op, ..) if cdot && *op == crate::act::CDOT => return true,
         Ast::Temporal(k, _) => return *k != "ENABLED",
         Ast::Ident(n) | Ast::Apply(n, _)
             if seen.insert(n.clone())
                 && defs
                     .get(n.as_str())
-                    .is_some_and(|d| action_level(&d.body, defs, seen)) =>
+                    .is_some_and(|d| action_level(&d.body, defs, cdot, seen)) =>
         {
             return true;
         }
@@ -335,7 +356,7 @@ fn action_level(a: &Ast, defs: &HashMap<&str, &Def>, seen: &mut HashSet<String>)
     }
     tla_mc::compile::children(a)
         .into_iter()
-        .any(|c| action_level(c, defs, seen))
+        .any(|c| action_level(c, defs, cdot, seen))
 }
 
 /// Whether `a` holds the name `n` anywhere, bound or free
