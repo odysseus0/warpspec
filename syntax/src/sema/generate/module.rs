@@ -94,8 +94,10 @@ impl Generator<'_> {
                 let mn = self.generate_module(inner, Some(cm), ctx)?;
                 self.pop_context();
                 self.add_module(inner.name.name.clone(), mn);
-                let inner_decls = self.module(mn).recursive_decls.clone();
-                self.module_mut(cm).recursive_decls.extend(inner_decls);
+                let inner_decls = self.module(mn).op_defs_in_recursive_section.clone();
+                self.module_mut(cm)
+                    .op_defs_in_recursive_section
+                    .extend(inner_decls);
             }
             Unit::Instance { local, instance } => {
                 self.generate_instance(instance, *local, cm, true)?;
@@ -571,7 +573,7 @@ impl Generator<'_> {
         def.in_recursive = true;
         def.in_recursive_section = true;
         def.recursive_section = section;
-        self.module_mut(cm).recursive_decls.push(odn);
+        self.module_mut(cm).op_defs_in_recursive_section.push(odn);
         odn
     }
 

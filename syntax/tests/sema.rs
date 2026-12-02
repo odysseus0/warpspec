@@ -382,30 +382,30 @@ fn instance_definitions_follow_sany_hash_table_order() {
 #[test]
 fn selectors_resolve_to_sany_subexpressions() {
     // SANY turns a selection with parameters into a LAMBDA over them applied to the
-    // arguments; these entries match its XMLExporter output
+    // arguments; these entries match its XMLExporter output, levels included
     let checked = check("Selectors");
     let dump = checked.dump().expect("accepted");
     let has = |line: &str| dump.iter().any(|l| l == line);
     let applies = |name: &str, args: &str| {
         has(&format!(
-            "(UserDefinedOpKind uniquename=\"{name}\" arity=\"0\" (originalOperator UserDefinedOpKind:{name}) (originallyDefinedInModule ModuleNode:Selectors) (body (OpApplNode (operator UserDefinedOpKind:LAMBDA) (operands {args}))) (params))"
+            "(UserDefinedOpKind level=\"0\" uniquename=\"{name}\" arity=\"0\" (originalOperator UserDefinedOpKind:{name}) (originallyDefinedInModule ModuleNode:Selectors) (body (OpApplNode level=\"0\" (operator UserDefinedOpKind:LAMBDA) (operands {args}))) (params))"
         ))
     };
     // `F(2)!2!(3)`: the second conjunct instantiated with x = 2 and y = 3
     assert!(applies(
         "I",
-        "(NumeralNode IntValue=\"2\") (NumeralNode IntValue=\"3\")"
+        "(NumeralNode level=\"0\" IntValue=\"2\") (NumeralNode level=\"0\" IntValue=\"3\")"
     ));
     assert!(has(
-        "(UserDefinedOpKind uniquename=\"LAMBDA\" arity=\"2\" (originalOperator UserDefinedOpKind:LAMBDA) (originallyDefinedInModule ModuleNode:Selectors) (body (LabelNode uniquename=\"inner\" arity=\"1\" (body (OpApplNode (operator UserDefinedOpKind:<) (operands (OpApplNode (operator FormalParamNode:y) (operands)) (OpApplNode (operator FormalParamNode:x) (operands))))) (params FormalParamNode:y))) (params (leibnizparam FormalParamNode:x (leibniz)) (leibnizparam FormalParamNode:y (leibniz))))"
+        "(UserDefinedOpKind level=\"0\" uniquename=\"LAMBDA\" arity=\"2\" (originalOperator UserDefinedOpKind:LAMBDA) (originallyDefinedInModule ModuleNode:Selectors) (body (LabelNode level=\"0\" uniquename=\"inner\" arity=\"1\" (body (OpApplNode level=\"0\" (operator UserDefinedOpKind:<) (operands (OpApplNode level=\"0\" (operator FormalParamNode:y) (operands)) (OpApplNode level=\"0\" (operator FormalParamNode:x) (operands))))) (params FormalParamNode:y))) (params (leibnizparam FormalParamNode:x (leibniz)) (leibnizparam FormalParamNode:y (leibniz))))"
     ));
     // `F(3)!2!(4)!<<`: the first operand of `y < x`
     assert!(applies(
         "T",
-        "(NumeralNode IntValue=\"3\") (NumeralNode IntValue=\"4\")"
+        "(NumeralNode level=\"0\" IntValue=\"3\") (NumeralNode level=\"0\" IntValue=\"4\")"
     ));
     assert!(has(
-        "(UserDefinedOpKind uniquename=\"LAMBDA\" arity=\"2\" (originalOperator UserDefinedOpKind:LAMBDA) (originallyDefinedInModule ModuleNode:Selectors) (body (OpApplNode (operator FormalParamNode:y) (operands))) (params (leibnizparam FormalParamNode:x (leibniz)) (leibnizparam FormalParamNode:y (leibniz))))"
+        "(UserDefinedOpKind level=\"0\" uniquename=\"LAMBDA\" arity=\"2\" (originalOperator UserDefinedOpKind:LAMBDA) (originallyDefinedInModule ModuleNode:Selectors) (body (OpApplNode level=\"0\" (operator FormalParamNode:y) (operands))) (params (leibnizparam FormalParamNode:x (leibniz)) (leibnizparam FormalParamNode:y (leibniz))))"
     ));
 }
 
@@ -426,12 +426,9 @@ fn duplicate_definition_warns_like_sany() {
 }
 
 #[test]
-fn level_errors_are_left_to_level_checking() {
+fn level_errors_come_from_level_checking() {
     // SANY rejects `x''` only when level checking: "Level error in applying operator '"
     let checked = check("PrecPrimePrime");
-    assert!(
-        checked.errors().iter().all(|e| e.phase == Phase::Level),
-        "{:?}",
-        checked.errors()
-    );
+    let phases: Vec<Phase> = checked.errors().iter().map(|e| e.phase).collect();
+    assert_eq!(phases, [Phase::Level], "{:?}", checked.errors());
 }

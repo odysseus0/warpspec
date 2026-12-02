@@ -27,8 +27,9 @@ use crate::diag::{Phase, Range};
 use crate::sema::Report;
 use crate::sema::graph::{
     DefLevels, FormalParam, Graph, Label, Loc, Module, NodeId, NodeKind, OpAppl, OpArg, OpDecl,
-    OpDef, OpDefKind, kind, levels,
+    OpDef, OpDefKind, kind,
 };
+use crate::sema::level;
 use crate::sema::load::SourceFile;
 use builtins::BUILTINS;
 use context::{Context, CtxId, Space};
@@ -673,13 +674,8 @@ impl<'g> Generator<'g> {
                 module: Some(module),
             }),
         );
-        let data = &mut self.graph[node].level;
-        data.level = level;
-        data.checked = 1;
-        if decl_kind == kind::CONSTANT_DECL {
-            data.level_params.insert(node);
-            data.all_params.insert(node);
-        }
+        level::init_decl_levels(self.graph, node);
+        debug_assert_eq!(self.graph[node].level.level, level);
         node
     }
 
@@ -697,7 +693,7 @@ impl<'g> Generator<'g> {
             source,
         } = def;
         let arity = params.len() as i32;
-        self.add(
+        let node = self.add(
             Some(range),
             NodeKind::OpDef(OpDef {
                 kind: OpDefKind::UserDefined,
@@ -716,15 +712,11 @@ impl<'g> Generator<'g> {
                 is_defined: defined,
                 labels: None,
                 compound_id: None,
-                levels: DefLevels {
-                    max_levels: vec![levels::MAX; arity as usize],
-                    weights: vec![0; arity as usize],
-                    is_leibniz: true,
-                    is_leibniz_arg: vec![true; arity as usize],
-                    ..DefLevels::default()
-                },
+                levels: DefLevels::default(),
             }),
-        )
+        );
+        level::init_def_levels(self.graph, node);
+        node
     }
 
     // ---- symbols ----
@@ -1034,7 +1026,7 @@ impl<'g> Generator<'g> {
         if open {
             def.recursive_section = section;
             def.in_recursive_section = in_section;
-            self.module_mut(cm).recursive_decls.push(odn);
+            self.module_mut(cm).op_defs_in_recursive_section.push(odn);
         }
     }
 

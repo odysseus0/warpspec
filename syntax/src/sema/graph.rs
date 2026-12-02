@@ -375,8 +375,6 @@ pub struct Module {
     pub is_instantiated: bool,
     /// `isStandard`
     pub is_standard: bool,
-    /// The OpDefNodes of open RECURSIVE sections, for `ModuleNode.levelCheck`
-    pub recursive_decls: Vec<NodeId>,
     /// `opDefsInRecursiveSection`: every `OpDefNode` created while generating this module
     /// whose `recursiveSection` is set (the RECURSIVE declarations and the definitions in
     /// their sections, including LET definitions), in creation order, so that each section's
