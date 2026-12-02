@@ -372,6 +372,11 @@ def test_forbidden_constructs_catch_injection_and_spare_real_models():
     assert pipeline.forbidden_constructs(emitted) == []
     climbing = "pub mod live {\n    use super::super::Instant;\n    mod m;\n    use core::ptr;\n}\n"
     assert pipeline.forbidden_constructs(climbing) == ["super::super", "mod", "core"]
+    # spec variables named like crates are data in the generated name table, but only there
+    names = 'pub const VAR_NAMES: &[&str] = &["unsat", "alloc", "std"];\n'
+    assert pipeline.forbidden_constructs(names) == []
+    smuggled = 'pub const VAR_NAMES: &[&str] = &["a"]; use std::fs;\n'
+    assert pipeline.forbidden_constructs(smuggled) == ["std"]
     # comment lines may name anything, and a form feed doesn't end a rust line comment; code before
     # a trailing comment, and a line indented with anything but spaces and tabs, is still scanned
     table = "//! - alloc: [3 keys -> subset of 2 values]\n    // std::env\nfn f() {}\n"

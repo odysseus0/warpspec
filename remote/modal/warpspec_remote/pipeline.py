@@ -363,8 +363,13 @@ _FORBIDDEN = re.compile(
     r"|#\s*!?\s*\[\s*(?:path|link|link_name|link_section|export_name|no_mangle|used|naked|unsafe)\b"
 )
 _INNER_ATTR = re.compile(r"#\s*!\s*\[(?!allow\()")
-# whole lines the generator emits that would otherwise match `_FORBIDDEN`
-_EMITTED = re.compile(r"[ \t]*(?:pub mod (?:trace|live) \{|use core::fmt::\{self, Write\};)[ \t]*")
+# whole lines the generator emits that would otherwise match `_FORBIDDEN`: the inline modules'
+# headers, and the table of state variable names, whose identifiers may be words such as `alloc`
+# (a name in quotes is data, and an identifier can't hold a quote or a backslash)
+_EMITTED = re.compile(
+    r"[ \t]*(?:pub mod (?:trace|live) \{|use core::fmt::\{self, Write\};"
+    r'|pub const VAR_NAMES: &\[&str\] = &\[(?:"[A-Za-z_][A-Za-z0-9_]*"(?:, "[A-Za-z_][A-Za-z0-9_]*")*)?\];)[ \t]*'
+)
 
 
 # the generator writes `pub const ON: bool = true;` in the model's `live` module when the cfg has

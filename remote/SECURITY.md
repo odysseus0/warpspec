@@ -64,10 +64,13 @@ What `remote/` does now:
   and a line that starts with `//` is never code, while generated layout tables name spec variables
   such as `alloc`. It also skips the exact lines the generator emits for its inline `trace` and
   `live` modules (`pub mod trace {`, `pub mod live {`, `use core::fmt::{self, Write};`), whose
-  single-level `super::` paths reach only the model and the host module that includes it.
+  single-level `super::` paths reach only the model and the host module that includes it, and the
+  `pub const VAR_NAMES` line when it holds only quoted identifiers, since spec variables may be
+  named `alloc` or `std`.
   Generated models use none of the refused constructs outside comments: every committed model in
-  `model/gen/` passes (`tests/test_pipeline.py`). The count of 183 corpus and fixture models was
-  measured at `9742971`, before the generator emitted those modules, and has not been re-run. The
+  `model/gen/` passes (`tests/test_pipeline.py`), as do all 232 models master's generator
+  produces from the `.cfg` files under `specs/` and the Examples corpus (64 of them carry
+  PROPERTY checks and are refused as unsupported unless the request sets `skip_liveness`). The
   PoC above, run through the real generator, is refused before any compiler starts.
 - The functions that touch user input (`build_model`, `run_l40s`, `run_h100`) have no secret, no
   Volume, no network (`block_network`), no Modal API access (`restrict_modal_access`), and each
