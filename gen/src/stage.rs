@@ -5056,18 +5056,31 @@ impl<'a> Gen<'a> {
         for x in ys {
             // a probe, so evaluating P leaves no checks or memos behind
             let mut probe = cx.clone();
+            probe.used_prime = false;
             // counted per check raised, as one merged into an earlier check of the same
-            // condition leaves `checks` as long as it was
+            // condition leaves `checks` as long as it was; and a P that reads the state is
+            // constant only on this branch, which a memo of the filter would not record
             let raised = (probe.raised, probe.unlogged, probe.err_at.len());
+            let reads = self.state_reads.get();
             let env2 = bind(env, elem, Bind::Val(V::C(x.clone())));
-            let quiet = |p: &Cx| (p.raised, p.unlogged, p.err_at.len()) == raised;
+            let quiet = |p: &Cx| {
+                (p.raised, p.unlogged, p.err_at.len()) == raised
+                    && !p.used_prime
+                    && self.state_reads.get() == reads
+            };
             match self.ev(&mut probe, &env2, body) {
                 Ok(V::C(CV::Bool(true))) if quiet(&probe) => keep.push(x),
                 Ok(V::C(CV::Bool(false))) if quiet(&probe) => {}
                 _ => return Ok(None),
             }
         }
-        Ok(Some(V::C(CV::Sym(Box::new(Sym::Subset(CV::set(keep)))))))
+        let sub = CV::Sym(Box::new(Sym::Subset(CV::set(keep))));
+        // listed when the generic filter would have listed it, so the value is the same one
+        // that filtering SUBSET of a small Y gives, and equal to the sets it equals
+        Ok(Some(V::C(match sub.elems() {
+            Ok(xs) => CV::set(xs),
+            Err(_) => sub,
+        })))
     }
 
     /// Raises TLC's error for a runtime argument outside a function's domain `dom`: a range

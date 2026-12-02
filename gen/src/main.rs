@@ -2026,6 +2026,18 @@ mod tests {
                 "{case}: {err:?}"
             );
         }
+        // P reads s', which Next fixes to 1 and Other to 2, so the filter is not one value
+        let prime = "EXTENDS Naturals, FiniteSets\nVARIABLE s\nF == {E \\in SUBSET (1..21) : \\A e \\in E : e = s'}\nInit == s = 0\nOther == s' = 2 /\\ {2} \\in F\nNext == s' = 1 /\\ Cardinality(F) = 2 /\\ ENABLED Other\nInv == s = 0";
+        let err = compile_main(
+            "subsetprime",
+            &[("Main", prime)],
+            &format!("{cfg}INVARIANT Inv\n"),
+        )
+        .expect_err("a predicate that reads the state is not rewritten");
+        assert!(
+            format!("{err:?}").contains("too large to enumerate"),
+            "subsetprime: {err:?}"
+        );
         // the Assert on member 2 raises the check an earlier Assert raised, which merges
         // into it rather than adding one
         let merged = "EXTENDS Naturals, TLC, FiniteSets\nVARIABLE s\nInit == s = 0\nNext == s' = s\nInv == /\\ IF s = 1 THEN Assert(FALSE, \"earlier\") ELSE TRUE\n       /\\ Cardinality({E \\in SUBSET (1..21) : \\A e \\in E : Assert(e # 2, \"e = 2\") /\\ e = 1}) = 2";
