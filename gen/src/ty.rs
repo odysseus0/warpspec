@@ -446,9 +446,9 @@ impl Ty {
     /// by leaf) out to that value, so a successor that violates the invariant there is
     /// encoded, checked and reported as a violation. A reach staging could not bound, or one
     /// farther than `slack` bits of values past the bound, moves it `2^slack - 1` past, and a
-    /// value beyond that still stops the run as an overflow. A leaf that would no longer fit
-    /// a word, such as a sequence whose elements widen, keeps its bounds, so a violation
-    /// there still stops the run as an overflow
+    /// value beyond that still stops the run as an overflow. A sequence's elements widen only
+    /// within their bit width, so every packed sequence and the room a word leaves an Append
+    /// stay the same; past that a violation there still stops the run as an overflow
     pub fn widen(&mut self, slack: u32, reach: &BTreeMap<Rc<str>, Reach>, notes: &mut Vec<String>) {
         match self {
             Ty::Int { lo, hi, lo_e, hi_e } => {
@@ -510,14 +510,15 @@ impl Ty {
                 .iter_mut()
                 .for_each(|(_, t)| t.widen(slack, reach, notes)),
             Ty::Seq { elem, .. } => {
+                // a wider element leaves an Append or `\o` less room in a word, and where
+                // that room runs out a CONSTRAINT cap prunes a successor that a later Tail
+                // would have trimmed back in range
                 let mut wide = elem.clone();
                 let mut said = Vec::new();
                 wide.widen(slack, reach, &mut said);
-                let old = std::mem::replace(elem, wide);
-                if self.width().is_ok_and(|w| w <= 64) {
+                if matches!((wide.width(), elem.width()), (Ok(a), Ok(b)) if a == b) {
+                    *elem = wide;
                     notes.extend(said);
-                } else if let Ty::Seq { elem, .. } = self {
-                    *elem = old;
                 }
             }
             Ty::Bool | Ty::Enum(_) | Ty::Set(_) => {}

@@ -878,6 +878,24 @@
           "stateDepth": 4
         }
       ]
+    },
+    {
+      "path": "specs/regress/InvBoundCon.tla",
+      "models": [
+        {
+          "path": "specs/regress/InvBoundCon.cfg",
+          "result": "safety failure: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InvBoundConViol.tla",
+      "models": [
+        {
+          "path": "specs/regress/InvBoundConViol.cfg",
+          "result": "safety failure: Inv"
+        }
+      ]
     }
   ]
 }

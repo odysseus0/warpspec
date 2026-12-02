@@ -1650,8 +1650,20 @@ fn generate(args: &Args) -> Result<(Model, Report)> {
             // bounds widened that far encodes those successors so their violation is
             // checked. What the wider bounds let this run stage further, such as a value
             // a universe lacks, comes only from expanding a state that violates an
-            // invariant, which the search never does, so its requests are dropped
-            break compile(args, &extra, &reach)?;
+            // invariant, which the search never does, so its requests are dropped. The
+            // wider bounds can still fail a check the first run passed, such as a symmetry
+            // whose keys widened apart; then the bounds stay as written, and a successor
+            // past one stops the run as an overflow, as before widening
+            break match compile(args, &extra, &reach) {
+                Ok(out) => out,
+                Err(e) => {
+                    let (model, mut report) = res?;
+                    report.notes.push(format!(
+                        "invariant bounds kept as written, so a successor past one stops the run as an overflow: widening them failed: {e}"
+                    ));
+                    (model, report)
+                }
+            };
         }
         round += 1;
         if round > 64 {
@@ -1948,8 +1960,10 @@ fn type_set<'a>(g: &Gen<'a>, env: &Env<'a>, v: &str, a: &'a Ast) -> Option<CV> {
 #[cfg(test)]
 mod tests {
     use super::{Args, compile, generate};
+    use crate::ty::{Edge, Past, Reach, Ty};
     use clap::Parser;
     use std::collections::BTreeMap;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// f[a] and f[b] get different integer encodings from the invariant, so permuting a and
@@ -2630,5 +2644,44 @@ mod tests {
     fn bounds_next_stays_inside_are_not_widened() {
         // (x + 1) % 4 stays in TypeOK's 0..3
         assert_eq!(fixture_types("InvBoundKept"), ["x: 0..3"]);
+    }
+
+    #[test]
+    fn invariant_bounds_widen_past_a_looser_constraint() {
+        // TLC checks invariants on a successor before pruning it, so x' = 3, past Inv's
+        // x <= 1 and CONSTRAINT x <= 2 alike, is encoded and reported as violating Inv
+        assert_eq!(fixture_types("InvBoundCon"), ["x: 0..3"]);
+        // x + 1 reaches 2, inside CONSTRAINT x <= 5
+        assert_eq!(fixture_types("InvBoundConViol"), ["x: 0..2"]);
+    }
+
+    #[test]
+    fn sequence_elements_widen_only_within_their_bits() {
+        let int = |lo, hi| Ty::Int {
+            lo: Some(lo),
+            hi: Some(hi),
+            lo_e: Edge::Invariant("s[_]".into()),
+            hi_e: Edge::Invariant("s[_]".into()),
+        };
+        let seq = |elem| Ty::Seq {
+            elem: Box::new(elem),
+            cap: Some(3),
+            cap_c: true,
+        };
+        let reach = BTreeMap::from([(
+            Rc::from("s[_]"),
+            Reach {
+                below: None,
+                above: Some(Past::To(3)),
+            },
+        )]);
+        // 0..2 and 0..3 both take 2 bits
+        let mut t = seq(int(0, 2));
+        t.widen(5, &reach, &mut Vec::new());
+        assert_eq!(t, seq(int(0, 3)));
+        // 0..1 takes 1 bit and 0..3 would take 2
+        let mut t = seq(int(0, 1));
+        t.widen(5, &reach, &mut Vec::new());
+        assert_eq!(t, seq(int(0, 1)));
     }
 }
