@@ -86,7 +86,13 @@ impl<P: Spec> Engine<P> for Gpu<P> {
         let n_cand = self.stream.clone_dtoh(&self.cand_len)?[0];
         if n_cand > self.cands || st[3] & (ERR_FRONTIER_FULL | ERR_TABLE_FULL) != 0 {
             // the kernels added keys to the level table for candidates they could not keep
+            let stale = self.fill > 0;
             self.clear_table()?;
+            if stale && st[3] & ERR_TABLE_FULL != 0 {
+                // earlier spans' keys took the room, so the span may fit the empty table
+                return self.expand(words, seed, out);
+            }
+
             return Ok(Expanded::Overflow);
         }
 

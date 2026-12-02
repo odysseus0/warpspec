@@ -51,7 +51,9 @@ fn forced_spills_keep_tlc_counts() {
             }
             if ram == "0" {
                 assert!(s["file_runs"].as_u64().unwrap() > 0 && s["file_chunks"].as_u64().unwrap() > 0, "{model}: {s}");
-                assert_eq!(s["peak_ram"].as_u64(), Some(0), "{model}: {s}");
+                // only the file runs' fence indexes stay in memory
+                assert_eq!(s["run_keys_ram"].as_u64(), Some(0), "{model}: {s}");
+                assert!(s["peak_ram"].as_u64().unwrap() * 64 <= s["bytes_written"].as_u64().unwrap(), "{model}: {s}");
             }
             if ram == "1G" {
                 assert_eq!(s["file_runs"].as_u64(), Some(0), "{model}: {s}");

@@ -21,9 +21,9 @@ use std::time::Instant;
 use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
-use crate::Totals;
 use crate::cset;
 use crate::generated::{Spec, check, first_failure};
+use crate::{ERR_INVARIANT, Totals};
 
 /// Load past which the hot tier is flushed before a batch goes in; the compact set is designed
 /// for 0.9, so inserts below this rarely find their buckets full
@@ -50,7 +50,7 @@ pub struct SpillArgs {
     #[arg(long, value_name = "DIR")]
     pub spill: Option<PathBuf>,
     /// Host memory the spilled fingerprints and frontier chunks may take before they go to
-    /// files, in bytes with an optional K, M, G or T suffix [default: half the memory available
+    /// files, in bytes with an optional K, M, G or T suffix [default on Linux: half the memory available
     /// when the run starts, from /proc/meminfo]
     #[arg(long, value_name = "BYTES", requires = "spill", value_parser = parse_bytes)]
     pub spill_ram: Option<u64>,
@@ -255,7 +255,9 @@ impl Store {
 
     /// Keeps a frontier chunk in host memory while the budget allows, else appends it to the
     /// frontier's file, opened on first use
-    fn put_chunk(&mut self, words: Vec<u64>, file: &mut Option<(File, u64)>) -> Result<Chunk> {
+    fn put_chunk(&mut self, mut words: Vec<u64>, file: &mut Option<(File, u64)>) -> Result<Chunk> {
+        // the budget counts what the chunk holds, so it may keep no spare capacity
+        words.shrink_to_fit();
         if self.reserve(words.len() as u64 * 8) {
             return Ok(Chunk::Ram(words));
         }
@@ -341,9 +343,14 @@ impl Store {
                 v.shrink_to_fit();
                 Ok(Run { len: v.len() as u64, at: Place::Ram(v) })
             }
-            Writer::File { file, mut out, fence, len, .. } => {
+            Writer::File { file, mut out, mut fence, len, .. } => {
                 out.flush()?;
                 drop(out);
+                // a file run's fence index stays in host memory, 8 bytes per 512 keys, so the
+                // budget counts it even past its limit
+                fence.shrink_to_fit();
+                self.used += fence.len() as u64 * 8;
+                self.stats.peak_ram = self.stats.peak_ram.max(self.used);
                 self.stats.file_runs += 1;
                 self.stats.bytes_written += len * 8;
                 Ok(Run { len, at: Place::File { file, fence } })
@@ -387,9 +394,11 @@ impl Store {
     }
 
     fn free(&mut self, r: Run) {
-        if let Place::Ram(v) = &r.at {
-            self.used -= v.len() as u64 * 8;
-        }
+        self.used -= match &r.at {
+            Place::Ram(v) => v.len(),
+            Place::File { fence, .. } => fence.len(),
+        } as u64
+            * 8;
     }
 
     /// Which of `queries` (sorted, distinct) some run holds
@@ -401,7 +410,35 @@ impl Store {
 
         let part = queries.len().div_ceil(workers(queries.len(), self.threads));
         let runs = &self.runs;
-        let mark = |q: &[u64], f: &mut [bool]| runs.iter().try_fold(0, |n, r| Ok::<u64, color_eyre::Report>(n + r.mark(q, f)?));
+        // newest runs first: they are the smallest and stay in host memory longest, and a key
+        // one of them holds is not looked for in the older, larger ones, which may be files
+        let mark = |q: &[u64], f: &mut [bool]| -> Result<u64> {
+            let mut read = 0;
+            let mut left: Vec<usize> = (0..q.len()).collect();
+            for r in runs.iter().rev() {
+                if left.is_empty() {
+                    break;
+                }
+
+                let sub: Vec<u64> = left.iter().map(|&i| q[i]).collect();
+                let mut hit = vec![false; sub.len()];
+                read += r.mark(&sub, &mut hit)?;
+                left = left
+                    .into_iter()
+                    .zip(hit)
+                    .filter_map(|(i, h)| {
+                        if h {
+                            f[i] = true;
+                            None
+                        } else {
+                            Some(i)
+                        }
+                    })
+                    .collect();
+            }
+
+            Ok(read)
+        };
         let read: Vec<Result<u64>> = if part == queries.len() {
             vec![mark(queries, &mut found)]
         } else {
@@ -610,6 +647,11 @@ impl Frontier {
     fn push(&mut self, st: &mut Store, mut words: &[u64]) -> Result<()> {
         self.states += (words.len() / self.w) as u64;
         while !words.is_empty() {
+            if self.open.capacity() == 0 {
+                // a full chunk then has no spare capacity for `put_chunk` to shed
+                self.open.reserve_exact(self.chunk * self.w);
+            }
+
             let room = self.chunk * self.w - self.open.len();
             let (a, b) = words.split_at(room.min(words.len()));
             self.open.extend_from_slice(a);
@@ -863,15 +905,15 @@ impl<P: Spec, E: Engine<P>> Search<'_, P, E> {
         let mut acc = Counts::default();
         let mut misses = Misses::default();
         while let Some(words) = cur.pop(&mut self.store)? {
-            self.expand(&words, seed, &mut misses, &mut acc)?;
-            if misses.fps.len() >= self.batch {
-                self.drain(&mut misses, &mut next)?;
-            }
+            self.expand(&words, seed, &mut misses, &mut acc, &mut next)?;
         }
 
         self.drain(&mut misses, &mut next)?;
         next.seal(&mut self.store)?;
         self.eng.end_level()?;
+        // the plain search stops on the level's expansion (deadlock, a full table) before it
+        // checks the invariants of the states that expansion found
+        check::<P>(acc.err & !ERR_INVARIANT, 0)?;
         check::<P>(acc.err, acc.inv)?;
         if let Some(l) = &mut self.levels {
             let ms = t.elapsed().as_secs_f64() * 1e3;
@@ -884,8 +926,9 @@ impl<P: Spec, E: Engine<P>> Search<'_, P, E> {
 
     /// Expands one chunk in spans of `span` states, running a span again in halves when the
     /// engine overflows; the span stays small while the model's branching needs it, as each
-    /// overflow costs a wasted expansion
-    fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses, acc: &mut Counts) -> Result<()> {
+    /// overflow costs a wasted expansion. A batch of misses drains into `next` once it is full,
+    /// after any span, so a chunk's misses never gather past one batch and one span
+    fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses, acc: &mut Counts, next: &mut Frontier) -> Result<()> {
         const GROW_AFTER: u32 = 16;
         let w = P::W;
         let n = words.len() / w;
@@ -896,6 +939,10 @@ impl<P: Spec, E: Engine<P>> Search<'_, P, E> {
                 Expanded::Done(c) => {
                     acc.add(c);
                     a = b;
+                    if out.fps.len() >= self.batch {
+                        self.drain(out, next)?;
+                    }
+
                     self.streak += 1;
                     if self.streak >= GROW_AFTER && self.span < self.chunk {
                         self.span = (self.span * 2).min(self.chunk);

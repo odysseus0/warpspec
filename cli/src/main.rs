@@ -96,7 +96,7 @@ struct CheckArgs {
     #[arg(long, value_name = "DIR", requires = "compact")]
     spill: Option<PathBuf>,
     /// Host memory --spill may fill before it writes to files, such as 512M or 64G
-    /// [default: half the memory available when the run starts]
+    /// [default on Linux: half the memory available when the run starts; required elsewhere]
     #[arg(long, value_name = "BYTES", requires = "spill", value_parser = check::parse_bytes)]
     spill_ram: Option<u64>,
     #[command(flatten)]
