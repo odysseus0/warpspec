@@ -744,6 +744,15 @@ fn describe(t: &Ty) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Ty::Var { shapes, fields } => format!(
+            "one of {} records [{}]",
+            shapes.len(),
+            fields
+                .iter()
+                .map(|(n, t)| format!("{n}: {}", describe(t)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         Ty::Fun(kv) => {
             let first = kv.first().map(|(_, t)| describe(t)).unwrap_or_default();
             if kv.iter().all(|(_, t)| describe(t) == first) {
