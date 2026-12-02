@@ -72,6 +72,17 @@ pub fn eval_error(m: String) -> String {
     format!("{EVAL_ERROR}{m}")
 }
 
+/// The type of a typed model value: TLC types a model value whose name is longer than two
+/// characters with `_` second, such as `a_1`, by its first character, and stops when it
+/// compares one with a value of another type
+pub fn model_type(m: &str) -> Option<char> {
+    let mut cs = m.chars();
+    match (cs.next(), cs.next(), cs.next()) {
+        (Some(c), Some('_'), Some(_)) => Some(c),
+        _ => None,
+    }
+}
+
 impl CV {
     /// The rank of a value's kind, which orders values of different kinds: an untyped model
     /// value first, as TLC orders it before any other value, tuples, records and functions
