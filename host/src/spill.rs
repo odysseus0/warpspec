@@ -140,8 +140,9 @@ pub(crate) enum Expanded {
     Done(Counts),
     /// The level table or the candidate buffer overflowed: the engine kept nothing of the
     /// chunk, counted nothing and cleared the level table, so the chunk can run again in parts.
-    /// It carries the spec's errors (deadlock, a failed invariant) the expansion had already
-    /// found, which a span of one state, unable to run again, reports before the overflow
+    /// It carries the spec's errors (deadlock, an encoding overflow, a failed invariant) the
+    /// expansion had already found, which a span of one state, unable to run again, reports
+    /// before the overflow
     Overflow(Faults),
 }
 

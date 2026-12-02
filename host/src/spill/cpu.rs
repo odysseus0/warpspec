@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::{Config, Counts, Engine, Expanded, Faults, Misses, decode, search};
 use crate::cset;
 use crate::generated::{CSet, FpTable, GenSink, LevelSink, Spec, first_failure, par_over, summary};
-use crate::{ERR_DEADLOCK, ERR_INVARIANT, ERR_TABLE_FULL, MAX_PROBE};
+use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, MAX_PROBE};
 
 /// Probes after which a level-table insert overflows the span; linear probing at half load
 /// averages under three
@@ -101,7 +101,7 @@ impl<P: Spec> Engine<P> for Cpu<P> {
                 level.0[slot].store(0, Ordering::Relaxed);
             }
 
-            return Ok(Expanded::Overflow(Faults { err: c.expand.err & ERR_DEADLOCK, inv: 0 }));
+            return Ok(Expanded::Overflow(Faults { err: c.expand.err & (ERR_DEADLOCK | ERR_ENCODING), inv: 0 }));
         }
 
         let hot = &self.hot;
