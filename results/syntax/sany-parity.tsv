@@ -528,11 +528,13 @@ specs/regress/GuardErr.tla	accept	accept	agree	same
 specs/regress/GuardedCase.tla	accept	accept	agree	same	
 specs/regress/GuardedCount.tla	accept	accept	agree	same	
 specs/regress/GuardedOps.tla	accept	accept	agree	same	
+specs/regress/HostileText.tla	accept	accept	agree	same	
 specs/regress/IdentityInst.tla	accept	accept	agree	same	
 specs/regress/IntOverflow.tla	accept	accept	agree	same	
 specs/regress/JavaBits.tla	accept	accept	agree	same	
 specs/regress/LcpSeq.tla	accept	accept	agree	same	
 specs/regress/LiveCounter.tla	accept	accept	agree	same	
+specs/regress/LiveLoop.tla	accept	accept	agree	same	
 specs/regress/LiveReview.tla	accept	accept	agree	same	
 specs/regress/LiveStrong.tla	accept	accept	agree	same	
 specs/regress/LiveTerm.tla	accept	accept	agree	same	
@@ -694,6 +696,7 @@ syntax/tests/fixtures/sema/LabelParamMissing.tla	reject	reject	agree	-	sany: lin
 syntax/tests/fixtures/sema/LambdaArity.tla	reject	reject	agree	-	sany: line 3, col 6 to line 3, col 6 of module LambdaArity | Lambda expression with arity 2 used as argument 1 of operator `F', || rust: semantic error in module LambdaArity at line 3, col 6 to line 3, col 6: Lambda expression with arity 2 used as argument 1 of operator `F',  but an operator of arity 1 is required.
 syntax/tests/fixtures/sema/LambdaAsExpr.tla	reject	reject	agree	-	sany: line 3, col 8 to line 3, col 19 of module LambdaAsExpr | LAMBDA expression used where an expression is required. || rust: semantic error in module LambdaAsExpr at line 3, col 8 to line 3, col 19: LAMBDA expression used where an expression is required.
 syntax/tests/fixtures/sema/LetInstanceOrder.tla	accept	accept	agree	same	
+syntax/tests/fixtures/sema/LocalInstance.tla	accept	accept	agree	same	
 syntax/tests/fixtures/sema/ModuleNotExtended.tla	reject	reject	agree	-	sany: line 2, col 12 to line 2, col 14 of module ModuleNotExtended | Module `Foo' used without being extended or instantiated. || rust: semantic error in module ModuleNotExtended at line 2, col 12 to line 2, col 14: Module `Foo' used without being extended or instantiated.
 syntax/tests/fixtures/sema/ModuleRedefined.tla	reject	reject	agree	-	sany: line 4, col 1 to line 5, col 4 of module ModuleRedefined | Multiply-defined module 'A': this definition or declaration conflicts || rust: semantic error in module ModuleRedefined at line 4, col 1 to line 5, col 4: Multiply-defined module 'A': this definition or declaration conflicts  with the one at line 2, col 1 to line 3, col 4 of module ModuleRedefined.
 syntax/tests/fixtures/sema/Monolith.tla	accept	accept	agree	same	
@@ -709,12 +712,22 @@ syntax/tests/fixtures/sema/RecursiveSectionVariable.tla	reject	reject	agree	-	sa
 syntax/tests/fixtures/sema/RecursiveUndefined.tla	reject	reject	agree	-	sany: line 2, col 11 to line 2, col 14 of module RecursiveUndefined | Symbol F declared in RECURSIVE statement but not defined. || rust: semantic error in module RecursiveUndefined at line 2, col 11 to line 2, col 14: Symbol F declared in RECURSIVE statement but not defined.
 syntax/tests/fixtures/sema/RecursiveWrongLevel.tla	reject	reject	agree	-	sany: line 3, col 10 to line 3, col 18 of module RecursiveWrongLevel | Recursive operator F defined at wrong LET/IN level. || rust: semantic error in module RecursiveWrongLevel at line 3, col 10 to line 3, col 18: Recursive operator F defined at wrong LET/IN level.
 syntax/tests/fixtures/sema/Redefined.tla	reject	reject	agree	-	sany: line 3, col 1 to line 3, col 6 of module Redefined | Operator F already defined or declared. || rust: semantic error in module Redefined at line 3, col 1 to line 3, col 6: Operator F already defined or declared.
+syntax/tests/fixtures/sema/SameNames.tla	accept	accept	agree	same	
 syntax/tests/fixtures/sema/SelectorLabel.tla	reject	reject	agree	-	sany: line 3, col 8 to line 3, col 14 of module SelectorLabel | Cannot find label `nolabel'. || rust: semantic error in module SelectorLabel at line 3, col 8 to line 3, col 14: Cannot find label `nolabel'.
 syntax/tests/fixtures/sema/SelectorOperand.tla	reject	reject	agree	-	sany: line 3, col 8 to line 3, col 8 of module SelectorOperand | Nonexistent operand specified by `argument selector 3'. || rust: semantic error in module SelectorOperand at line 3, col 8 to line 3, col 8: Nonexistent operand specified by `argument selector 3'.
 syntax/tests/fixtures/sema/Selectors.tla	accept	accept	agree	same	
 syntax/tests/fixtures/sema/StepAsExpression.tla	reject	reject	agree	-	sany: line 4, col 7 to line 4, col 10 of module StepAsExpression | Step number of non-expression step used as an expression. || rust: semantic error in module StepAsExpression at line 4, col 7 to line 4, col 10: Step number of non-expression step used as an expression.
 syntax/tests/fixtures/sema/UnknownSymbol.tla	reject	reject	agree	-	sany: line 2, col 7 to line 2, col 7 of module UnknownSymbol | Unknown operator: `y'. || rust: semantic error in module UnknownSymbol at line 2, col 7 to line 2, col 7: Unknown operator: `y'.
 syntax/tests/fixtures/sema/WrongArity.tla	reject	reject	agree	-	sany: line 3, col 7 to line 3, col 12 of module WrongArity | The operator F requires 1 arguments. || rust: semantic error in module WrongArity at line 3, col 7 to line 3, col 12: The operator F requires 1 arguments.
+syntax/tests/fixtures/sema/load/BadByte/M.tla	reject	reject	agree	-	sany: Lexical error at line 2, column 6.  Encountered: "\ufffd" (65533), after : "" | Fatal errors while parsing TLA+ spec in file M.tla || rust: parse error in module Naturals at line 2, col 6 to line 2, col 6: lexical error: unexpected character '�'
+syntax/tests/fixtures/sema/load/BadByte/Naturals.tla	reject	reject	agree	-	sany: Lexical error at line 2, column 6.  Encountered: "\ufffd" (65533), after : "" | Fatal errors while parsing TLA+ spec in file Naturals.tla || rust: parse error in module Naturals at line 2, col 6 to line 2, col 6: lexical error: unexpected character '�'
+syntax/tests/fixtures/sema/load/BracketAfterError/M.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 14 of module M | Unknown operator: `Undefined'. || rust: semantic error in module M at line 2, col 6 to line 2, col 14: Unknown operator: `Undefined'.
+syntax/tests/fixtures/sema/load/EveryModule/BadOne.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 7 of module BadOne | Unknown operator: `U1'. || rust: semantic error in module BadOne at line 2, col 6 to line 2, col 7: Unknown operator: `U1'.
+syntax/tests/fixtures/sema/load/EveryModule/BadTwo.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 7 of module BadTwo | Unknown operator: `U2'. || rust: semantic error in module BadTwo at line 2, col 6 to line 2, col 7: Unknown operator: `U2'.
+syntax/tests/fixtures/sema/load/EveryModule/M.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 7 of module BadOne | Unknown operator: `U1'. || rust: semantic error in module BadOne at line 2, col 6 to line 2, col 7: Unknown operator: `U1'.
+syntax/tests/fixtures/sema/load/InheritedInner/M.tla	accept	accept	agree	same	
+syntax/tests/fixtures/sema/load/InheritedInner/Outer.tla	accept	accept	agree	same	
+syntax/tests/fixtures/sema/load/MissingBeforeBracket/M.tla	reject	reject	agree	-	sany: In module M | Cannot find source file for module NoSuchModule imported in module M. || rust: load error in module M: cannot find source file for module NoSuchModule imported in module M
 third_party/CommunityModules/.smoke/SmokeBagsExt.tla	reject	reject	agree	-	sany: In module SmokeBagsExt | Cannot find source file for module BagsExtTests imported in module SmokeBagsExt. || rust: load error in module SmokeBagsExt: cannot find source file for module BagsExtTests imported in module SmokeBagsExt
 third_party/CommunityModules/.smoke/SmokeBagsExtTests.tla	reject	reject	agree	-	sany: In module SmokeBagsExtTests | Cannot find source file for module BagsExtTests imported in module SmokeBagsExtTests. || rust: load error in module SmokeBagsExtTests: cannot find source file for module BagsExtTests imported in module SmokeBagsExtTests
 third_party/CommunityModules/.smoke/SmokeBitwise.tla	reject	reject	agree	-	sany: In module SmokeBitwise | Cannot find source file for module BitwiseTests imported in module SmokeBitwise. || rust: load error in module SmokeBitwise: cannot find source file for module BitwiseTests imported in module SmokeBitwise
