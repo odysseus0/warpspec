@@ -85,6 +85,35 @@ pub enum Kind {
     Error,
 }
 
+/// What staging can do to a branch besides binding temps: checks raised, guards, and
+/// assignments. A failed staging that changed none of these can be retried another way
+#[derive(PartialEq)]
+struct Effects {
+    checks: usize,
+    raised: usize,
+    err_at: usize,
+    pre: usize,
+    post: usize,
+    assigns: usize,
+    conds: usize,
+    failed: bool,
+}
+
+impl Effects {
+    fn of(cx: &Cx) -> Self {
+        Effects {
+            checks: cx.checks.len(),
+            raised: cx.raised,
+            err_at: cx.err_at.len(),
+            pre: cx.pre.len(),
+            post: cx.post.len(),
+            assigns: cx.assigns.len(),
+            conds: cx.conds.len(),
+            failed: cx.failed.is_some(),
+        }
+    }
+}
+
 /// One evaluation context: a block of statements, plus, in an action, the branch so far
 #[derive(Clone, Default)]
 pub struct Cx {
@@ -401,6 +430,9 @@ pub struct Gen<'a> {
     pub reads: RefCell<HashMap<String, (&'static str, usize)>>,
     /// nesting of user operator calls being staged, to stop recursion that never folds
     pub depth: Cell<u32>,
+    /// set while a call is staged once per member of an argument (`call_per_member`), so a
+    /// failing call inside one is not split again
+    pub splitting: Cell<bool>,
     /// whether an operator (by name and body) calls itself
     pub rec_cache: RefCell<HashMap<(String, usize), bool>>,
     /// Bounds known at generation time for runtime integer temps, by temp name
@@ -4573,6 +4605,66 @@ impl<'a> Gen<'a> {
         acc.ok_or_else(|| failed.unwrap_or_else(|| "empty case split".into()))
     }
 
+    /// A call that failed to stage, staged again once per member of each argument that holds
+    /// one of a few constants, such as a variable typed by the strings a set lists, with the
+    /// results selected by which members the arguments hold. None when no argument is such a
+    /// value, its arguments do not stage, or the call is inside another such split
+    fn call_per_member(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        n: &str,
+        args: &'a [Ast],
+    ) -> R<Option<V>> {
+        let Some(op @ Bind::Op(ps, ar, _, _)) = self.op_named(env, n) else {
+            return Ok(None);
+        };
+        if self.splitting.get()
+            || ps.len() != args.len()
+            || ar.is_some_and(|ar| ar.iter().any(|&k| k > 0))
+        {
+            return Ok(None);
+        }
+        let before = Effects::of(cx);
+        let mut vs = Vec::new();
+        for a in args {
+            match self.ev(cx, env, a) {
+                Ok(v) => vs.push(v),
+                Err(_) if Effects::of(cx) == before => return Ok(None),
+                Err(m) => return Err(m),
+            }
+        }
+        let cases: usize = vs
+            .iter()
+            .map(|v| match v {
+                V::E(u, _) if u.len() > 1 => u.len(),
+                _ => 1,
+            })
+            .product();
+        if cases < 2 || cases > MAX_SPLIT {
+            return Ok(None);
+        }
+        self.splitting.set(true);
+        let r = self.split_args(cx, &op, vs, 0);
+        self.splitting.set(false);
+        r.map(Some)
+    }
+
+    /// `op` on `args`, staged per member of each enum argument from index `i` on
+    fn split_args(&self, cx: &mut Cx, op: &Bind<'a>, args: Vec<V>, i: usize) -> R<V> {
+        let Some((j, u, c)) = args.iter().enumerate().skip(i).find_map(|(j, v)| match v {
+            V::E(u, c) if u.len() > 1 => Some((j, u.clone(), c.clone())),
+            _ => None,
+        }) else {
+            return self.call_vals(cx, op, args);
+        };
+        self.per_member(cx, &u, &c, |g, cx, m| {
+            let mut a = args.clone();
+            a[j] = V::C(m);
+            g.split_args(cx, op, a, j + 1)
+        })
+    }
+
     /// Calls an operator with already-evaluated arguments
     fn call_vals(&self, cx: &mut Cx, op: &Bind<'a>, args: Vec<V>) -> R<V> {
         let Bind::Op(ps, _, body, e) = op else {
@@ -4643,10 +4735,16 @@ impl<'a> Gen<'a> {
             if d >= MAX_CALL_DEPTH {
                 return Err(format!("{n}: calls nest past {MAX_CALL_DEPTH}"));
             }
+            let before = Effects::of(cx);
             self.depth.set(d + 1);
             let r = self.ev(cx, &e, body);
             self.depth.set(d);
-            return r;
+            return match r {
+                Err(m) if Effects::of(cx) == before => {
+                    self.call_per_member(cx, env, n, args)?.ok_or(m)
+                }
+                r => r,
+            };
         }
         let mut a = Vec::new();
         let ev_args = |cx: &mut Cx, a: &mut Vec<V>| -> R<()> {
@@ -6022,6 +6120,38 @@ impl<'a> Gen<'a> {
                         V::Seq(t, c) => {
                             let len = self.seq_len(cx, t, c);
                             self.runtime_range(cx, &C(CV::Int(1)), &len)?
+                        }
+                        // one of several constant functions: the domain of each, chosen by
+                        // the value's index, as a bitset over every key any of them has
+                        V::E(u, c) if u.list.iter().all(|x| x.graph().is_some()) => {
+                            let doms: Vec<CV> = u
+                                .list
+                                .iter()
+                                .map(|x| {
+                                    CV::set(
+                                        x.graph().unwrap().into_iter().map(|(k, _)| k).collect(),
+                                    )
+                                })
+                                .collect();
+                            if let Some(d) = doms.first()
+                                && doms.iter().all(|x| x == d)
+                            {
+                                C(d.clone())
+                            } else {
+                                let CV::Set(list) = CV::set(doms.clone()) else {
+                                    unreachable!()
+                                };
+                                let w = Rc::new(Univ::new(list));
+                                let mut code = "0u64".to_string();
+                                for (i, d) in doms.iter().enumerate().rev() {
+                                    code = format!(
+                                        "if {c} == {i} {{ {}u64 }} else {{ {code} }}",
+                                        w.idx[d]
+                                    );
+                                }
+                                let e = V::E(w, self.t(cx, "u64", code));
+                                self.enum_as_set(cx, e)?
+                            }
                         }
                         _ => C(CV::set(
                             graph(&v)

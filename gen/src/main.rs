@@ -845,6 +845,7 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
         tmp: Default::default(),
         reads: Default::default(),
         depth: Default::default(),
+        splitting: Default::default(),
         rec_cache: Default::default(),
         ibounds: Default::default(),
         state_reads: Default::default(),
