@@ -172,7 +172,6 @@ impl CV {
         }
     }
 
-
     /// The members of `b` when this listed set is `SUBSET b`: its members are sets, and there
     /// are 2^n of them for the n values they hold between them
     pub fn powerset_base(&self) -> Option<Vec<CV>> {
