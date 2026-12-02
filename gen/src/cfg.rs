@@ -48,7 +48,7 @@ const SECTIONS: &[&str] = &[
 /// Parses the cfg text `src`
 pub fn parse(src: &str) -> Result<Cfg, String> {
     let mut toks = tla_mc::lexer::lex(src)?;
-    let scopes = take_scopes(&mut toks);
+    let scopes = take_scopes(&mut toks)?;
     let mut base = parser::parse_cfg(toks)?;
     let mut scoped_values = Vec::new();
     let mut constants = Vec::new();
@@ -73,7 +73,7 @@ pub fn parse(src: &str) -> Result<Cfg, String> {
 /// position of its assignment among the section's `X = v` assignments, which `parse_cfg`
 /// lists in that order, and M. It reads the cfg as `parse_cfg` does, so a section keyword
 /// that a value or substitution holds, as in `Tag = {NEXT}`, starts no section
-fn take_scopes(toks: &mut Vec<Token>) -> Vec<(usize, String)> {
+fn take_scopes(toks: &mut Vec<Token>) -> Result<Vec<(usize, String)>, String> {
     let ident = |t: Option<&Token>| match t.map(|t| &t.tok) {
         Some(Tok::Ident(s)) => Some(s.clone()),
         _ => None,
@@ -114,29 +114,37 @@ fn take_scopes(toks: &mut Vec<Token>) -> Vec<(usize, String)> {
                 toks.drain(i..i + 3);
             }
             k += 1;
-            i = skip_value(toks, i);
+            i = skip_value(toks, i)?;
         }
     }
-    out
+    Ok(out)
 }
 
-/// The position after the cfg value at `i`, read as `parse_cfg`'s `cfg_val` reads it
-fn skip_value(toks: &[Token], i: usize) -> usize {
-    match toks.get(i).map(|t| &t.tok) {
+/// The position after the cfg value at `i`, read as `parse_cfg`'s `cfg_val` reads it, except
+/// that the members of a set or tuple must be separated by commas, as TLC requires and
+/// `cfg_val` does not
+fn skip_value(toks: &[Token], i: usize) -> Result<usize, String> {
+    let is = |i: usize, o: &str| matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Op(x)) if *x == o);
+    Ok(match toks.get(i).map(|t| &t.tok) {
         Some(Tok::Op("-")) => i + 2,
         Some(Tok::Op(o @ ("{" | "<<"))) => {
             let close = if *o == "{" { "}" } else { ">>" };
             let mut i = i + 1;
-            while i < toks.len() && !matches!(&toks[i].tok, Tok::Op(x) if *x == close) {
-                i = skip_value(toks, i);
-                if matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Op(","))) {
+            while i < toks.len() && !is(i, close) {
+                i = skip_value(toks, i)?;
+                if is(i, ",") {
                     i += 1;
+                } else if !is(i, close) {
+                    let at = toks.get(i).map_or(String::new(), |t| {
+                        format!(" at line {} col {}", t.line, t.col)
+                    });
+                    return Err(format!("cfg: expected , or {close} in a value{at}"));
                 }
             }
             i + 1
         }
         _ => i + 1,
-    }
+    })
 }
 
 /// The name the definition X of module M reads its cfg value under; no TLA+ name holds a `[`
@@ -250,5 +258,7 @@ mod tests {
         );
         assert_eq!(c.base.substitutions, vec![("F".into(), "G".into())]);
         assert_eq!(c.base.init.as_deref(), Some("Init"));
+        let err = parse("CONSTANT Val = [M]{1 2}\nINIT Init\n").err().unwrap();
+        assert!(err.contains("expected , or }"), "{err}");
     }
 }

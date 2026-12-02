@@ -109,8 +109,21 @@ pub fn rewrite(toks: &mut Vec<Token>) -> Result<Params, String> {
             let commas = inner.iter().skip(1).step_by(2).all(|t| is_op(Some(t), ","));
             if inner.len() % 2 == 1 && commas && names.len() == inner.len().div_ceil(2) {
                 let key = arity_name(name, names.len());
-                if params.contains_key(&key) {
+                // TLA+ gives a name one definition whatever its arity, as the P/n names do not
+                if params
+                    .keys()
+                    .any(|k| k.rsplit_once('/').map(|(b, _)| b) == Some(name))
+                {
                     return Err(format!("parameterized instance {name} is defined twice"));
+                }
+                if let Some(p) = names
+                    .iter()
+                    .enumerate()
+                    .find_map(|(k, p)| names[..k].contains(p).then_some(p))
+                {
+                    return Err(format!(
+                        "parameterized instance {name} declares the parameter {p} twice"
+                    ));
                 }
                 toks[i].tok = Tok::Ident(key.clone());
                 params.insert(key, names);
@@ -222,13 +235,11 @@ fn applies(a: &Ast, n: &str) -> bool {
             .any(|c| applies(c, n))
 }
 
-/// Refuses an instance whose expansion by tla-mc would not mean what TLA+ does: a definition
-/// name two of `M`'s modules share (a LOCAL one, which tla-mc does not keep apart), one that
-/// clashes with tla-mc's `__sub_` helpers, a WITH substitution for an operator constant other
-/// than by the operator of the same name, which tla-mc substitutes only where it is not applied, a
-/// substitution of a variable by an action or temporal formula, and, for a named instance, an
-/// infix or prefix operator, which is looked up by its symbol rather than through the instance
-pub fn check_group(
+/// Refuses an instance that substitutes a variable of `M` by an action or temporal formula,
+/// written in WITH or, when WITH leaves the variable out, the definition of its name in
+/// `outer`, the definitions the instantiating module sees. TLA+ rejects such a module, so
+/// unlike `check_group` this holds whether the instance is used or not
+pub fn check_levels(
     inst: &Instance,
     group: &[Module],
     outer: &HashMap<&str, &Def>,
@@ -248,6 +259,28 @@ pub fn check_group(
             "INSTANCE {m}: WITH {x} <- e substitutes a variable by an action or temporal formula"
         ));
     }
+    // a variable WITH leaves out is substituted by the definition of that name, if any
+    if let Some(v) = vars.iter().find(|v| {
+        !inst.subs.iter().any(|(x, _)| x == *v)
+            && outer.get(*v).is_some_and(|d| {
+                d.params.is_empty() && action_level(&d.body, outer, &mut HashSet::new())
+            })
+    }) {
+        return Err(format!(
+            "INSTANCE {m}: the definition {v} that substitutes {m}'s variable {v} is an action or temporal formula"
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses an instance whose expansion by tla-mc would not mean what TLA+ does: a definition
+/// name two of `M`'s modules share (a LOCAL one, which tla-mc does not keep apart), one that
+/// clashes with tla-mc's `__sub_` helpers, a WITH substitution for an operator constant other
+/// than by the operator of the same name, which tla-mc substitutes only where it is not
+/// applied, and, for a named instance, an infix or prefix operator, which is looked up by its
+/// symbol rather than through the instance
+pub fn check_group(inst: &Instance, group: &[Module]) -> Result<(), String> {
+    let m = &inst.module;
     let mut seen: HashMap<&str, String> = HashMap::new();
     for d in group.iter().flat_map(|g| &g.defs) {
         let sig = format!("{:?}|{:?}|{:?}", d.params, d.op_arity, d.body);
@@ -321,14 +354,8 @@ fn param_name(inst: &Instance, p: &str) -> String {
 
 /// The definitions `P(x)!Op` of the parameterized instance `inst` of the modules `group`, each
 /// taking the instance's parameters `ps` before its own; `M`'s ASSUMEs are dropped, since they
-/// read the parameters and TLC checks only the root module's and those it extends. `outer`
-/// holds the definitions the instantiating module sees, which its WITH clause may name
-pub fn expand(
-    inst: &Instance,
-    ps: &[String],
-    group: &[Module],
-    outer: &HashMap<&str, &Def>,
-) -> Result<Expanded, String> {
+/// read the parameters and TLC checks only the root module's and those it extends
+pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expanded, String> {
     let m = &inst.module;
     let consts: HashSet<&str> = group
         .iter()
@@ -352,7 +379,7 @@ pub fn expand(
             ));
         }
     }
-    check_group(inst, group, outer)?;
+    check_group(inst, group)?;
     // M cannot bind a constant's name, but tla-mc does not check that; the renaming below
     // relies on it
     for d in group.iter().flat_map(|g| &g.defs) {

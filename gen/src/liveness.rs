@@ -15,7 +15,7 @@
 //! atom `ENABLED <<A>>_v` and the step atom `<<A>>_v`
 
 use crate::cv::{CV, R};
-use crate::stage::{Bind, Cx, Env, Gen, Kind, V, lookup};
+use crate::stage::{Bind, Cx, Env, Fresh, Gen, Kind, V, lookup};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tla_mc::ast::Ast;
 
@@ -356,9 +356,9 @@ pub struct Atom<'a> {
     pub kind: AtomKind<'a>,
     pub env: Env<'a>,
     pub label: String,
-    /// Stated by an instantiated module, so its `ENABLED` primes substituted variables as
-    /// variables of their own (`Cx::fresh`)
-    pub fresh: bool,
+    /// The substituted variables its `ENABLED` primes as variables of its own, when an
+    /// instantiated module states it (`Cx::fresh`)
+    pub fresh: Fresh,
 }
 
 /// One fairness constraint of the SPECIFICATION: strong or weak, its `ENABLED <<A>>_v` state
@@ -389,8 +389,9 @@ pub struct Live<'a> {
     /// SPECIFICATION conjuncts that constrain behaviors as fairness does but are not WF or SF,
     /// such as `<>[][A]_v`, conjoined into every check
     pub assume: Vec<Tf>,
-    /// whether the formula being translated was reached through a definition INSTANCE produced
-    pub in_inst: bool,
+    /// the fresh variables of the definition INSTANCE produced that the formula being
+    /// translated was reached through (`Cx::fresh`)
+    pub in_inst: Fresh,
 }
 
 /// The lowered liveness section of a model
@@ -585,7 +586,7 @@ impl<'a> Live<'a> {
             kind,
             env: env.clone(),
             label,
-            fresh: self.in_inst,
+            fresh: self.in_inst.clone(),
         });
         self.state.len() - 1
     }
@@ -602,7 +603,7 @@ impl<'a> Live<'a> {
             kind,
             env: env.clone(),
             label,
-            fresh: self.in_inst,
+            fresh: self.in_inst.clone(),
         });
         self.step.len() - 1
     }
@@ -695,12 +696,14 @@ impl<'a> Live<'a> {
     ) -> R<T> {
         let named = match a {
             Ast::Ident(n) | Ast::Apply(n, _) if lookup(env, n).is_none() => {
-                g.inst_defs.contains(g.subst.get(n).unwrap_or(n))
+                g.fresh_sets.get(g.subst.get(n).unwrap_or(n)).cloned()
             }
-            _ => false,
+            _ => None,
         };
-        let was = self.in_inst;
-        self.in_inst |= named;
+        let was = self.in_inst.clone();
+        if named.is_some() {
+            self.in_inst = named;
+        }
         let r = f(self);
         self.in_inst = was;
         r
@@ -1024,7 +1027,7 @@ impl<'a> Live<'a> {
                     let mut base = Cx::on("s");
                     base.no_family = true;
                     base.live = true;
-                    base.fresh = at.fresh;
+                    base.fresh = at.fresh.clone();
                     for st in &cx.stmts {
                         seen.insert(st.clone());
                     }

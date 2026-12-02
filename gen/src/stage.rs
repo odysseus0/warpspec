@@ -157,10 +157,12 @@ pub struct Cx {
     /// Set where a branch cannot be a family slot, as inside ENABLED, which needs each
     /// branch's guards whole
     pub no_family: bool,
-    /// Inside an `ENABLED` that an instantiated module states (`I!Spec`'s fairness): a variable
-    /// of that module which INSTANCE substitutes is primed as a variable of its own, unbound
-    /// until the action assigns it, since substitution does not reach primes under `ENABLED`
-    pub fresh: bool,
+    /// Inside an `ENABLED` that an instantiated module states (`I!Spec`'s fairness, or an
+    /// invariant `I!CanGo`): the substituted variables of the instances that enclose the
+    /// statement, each primed as a variable of its own, unbound until the action assigns it,
+    /// since substitution does not reach primes under `ENABLED`. Those of an instance M itself
+    /// makes, or of the caller's, stay substituted
+    pub fresh: Fresh,
     /// Staging a liveness atom, which unrolls each runtime domain into at most `LIVE_UNROLL`
     /// branches
     pub live: bool,
@@ -390,11 +392,12 @@ pub struct Gen<'a> {
     /// The definitions `I!__sub_x` INSTANCE adds for each substituted variable x of a module,
     /// which take a parameterized instance's parameters when x's substitution reads them
     pub abstract_vars: HashSet<String>,
-    /// The definitions INSTANCE expansion produced
-    pub inst_defs: HashSet<String>,
-    /// The operand of each `ENABLED` an instantiated module states, by address (see
-    /// `stated_enabled`)
-    pub inst_enabled: HashSet<usize>,
+    /// Each definition INSTANCE produced that an `ENABLED` in it primes variables of its own
+    /// for, and those variables (`Cx::fresh`)
+    pub fresh_sets: HashMap<String, Rc<HashSet<String>>>,
+    /// The operand of each `ENABLED` an instantiated module states, by address, and its fresh
+    /// variables (see `stated_enabled`)
+    pub inst_enabled: HashMap<usize, Rc<HashSet<String>>>,
     pub memo: RefCell<HashMap<String, CV>>,
     pub layout: Option<Layout>,
     pub tmp: Cell<usize>,
@@ -3665,7 +3668,7 @@ impl<'a> Gen<'a> {
         if self.vars.iter().any(|v| v == n) {
             return self.read_var(cx, n);
         }
-        if cx.fresh && cx.primed && self.abstract_vars.contains(n) {
+        if cx.primed && is_fresh(&cx.fresh, n) {
             cx.used_prime = true;
             return cx.assigns.get(n).cloned().ok_or(format!(
                 "{n}' read under ENABLED before the action assigns it"
@@ -4343,7 +4346,7 @@ impl<'a> Gen<'a> {
     fn apply_op(&self, cx: &mut Cx, env: &Env<'a>, n: &str, args: &'a [Ast]) -> R<V> {
         // TLC primes a substituted variable under an instance's ENABLED as a variable of its
         // own, which for a parameterized instance's `P!__sub_v(k)` is not modeled
-        if cx.fresh && cx.primed && self.abstract_vars.contains(n) && lookup(env, n).is_none() {
+        if cx.primed && is_fresh(&cx.fresh, n) && lookup(env, n).is_none() {
             return Err(format!(
                 "{n}' under ENABLED of a parameterized instance is not supported"
             ));
@@ -5619,7 +5622,7 @@ impl<'a> Gen<'a> {
             Ast::Unchanged(x) => {
                 let mut acc = C(CV::Bool(true));
                 let (mut vars, mut exprs) = (Vec::new(), Vec::new());
-                self.unchanged_parts(env, x, cx.fresh, &mut vars, &mut exprs);
+                self.unchanged_parts(env, x, &cx.fresh, &mut vars, &mut exprs);
                 for (e2, env2) in exprs {
                     let same = self.same_after(cx, &env2, e2)?;
                     acc = self.and(cx, acc, same)?;
@@ -6135,7 +6138,7 @@ impl<'a> Gen<'a> {
             conds: cx.conds.clone(),
             no_family: true,
             // substitution does not reach the primes of an ENABLED that M states
-            fresh: self.inst_enabled.contains(&(a as *const Ast as usize)),
+            fresh: self.inst_enabled.get(&(a as *const Ast as usize)).cloned(),
             ..Default::default()
         };
         let brs = self.enumerate(a, env, base)?;
@@ -6563,7 +6566,7 @@ impl<'a> Gen<'a> {
         &self,
         env: &Env<'a>,
         x: &'a Ast,
-        fresh: bool,
+        fresh: &Fresh,
         vars: &mut Vec<String>,
         exprs: &mut Vec<(&'a Ast, Env<'a>)>,
     ) {
@@ -6574,7 +6577,7 @@ impl<'a> Gen<'a> {
                     let e = e.clone();
                     self.unchanged_parts(&e, a, fresh, vars, exprs)
                 }
-                None if fresh && self.abstract_vars.contains(n) => vars.push(n.clone()),
+                None if is_fresh(fresh, n) => vars.push(n.clone()),
                 None if self
                     .defs
                     .get(n.as_str())
@@ -6590,7 +6593,9 @@ impl<'a> Gen<'a> {
             // `P!__sub_v(k)`, a variable of a parameterized instance: what its substitution
             // names with the instance's arguments
             Ast::Apply(n, args)
-                if !fresh && self.abstract_vars.contains(n) && lookup(env, n).is_none() =>
+                if !is_fresh(fresh, n)
+                    && self.abstract_vars.contains(n)
+                    && lookup(env, n).is_none() =>
             {
                 match self.user_call(env, n, args) {
                     Ok(Some((body, e))) => self.unchanged_parts(&e, body, fresh, vars, exprs),
@@ -6624,30 +6629,34 @@ impl<'a> Gen<'a> {
     }
 }
 
-/// The operand of each `ENABLED` in the definitions `inst_defs` that INSTANCE produced, by
-/// address, except in the definitions of a top-level instance's WITH substitutions, which the
-/// instantiating module states: `I!__sub_x` but not `I!J!__sub_y`, which M states
-pub fn stated_enabled(defs: &HashMap<String, &Def>, inst_defs: &HashSet<String>) -> HashSet<usize> {
-    fn walk(a: &Ast, out: &mut HashSet<usize>) {
+/// The variables an `ENABLED` primes as its own (`Cx::fresh`), if any
+pub type Fresh = Option<Rc<HashSet<String>>>;
+
+/// Whether `n` is one of the fresh variables `f`
+pub fn is_fresh(f: &Fresh, n: &str) -> bool {
+    f.as_ref().is_some_and(|s| s.contains(n))
+}
+
+/// The operand of each `ENABLED` in a definition `fresh_sets` names, by address, with that
+/// definition's fresh variables
+pub fn stated_enabled(
+    defs: &HashMap<String, &Def>,
+    fresh_sets: &HashMap<String, Rc<HashSet<String>>>,
+) -> HashMap<usize, Rc<HashSet<String>>> {
+    fn walk(a: &Ast, set: &Rc<HashSet<String>>, out: &mut HashMap<usize, Rc<HashSet<String>>>) {
         if let Ast::Temporal("ENABLED", xs) = a
             && let [x] = xs.as_slice()
         {
-            out.insert(x as *const Ast as usize);
+            out.insert(x as *const Ast as usize, set.clone());
         }
         tla_mc::compile::children(a)
             .into_iter()
-            .for_each(|c| walk(c, out));
+            .for_each(|c| walk(c, set, out));
     }
-    let mut out = HashSet::new();
-    for n in inst_defs {
-        let root_sub = n.matches('!').count() == 1
-            && n.rsplit('!')
-                .next()
-                .is_some_and(|x| x.starts_with("__sub_"));
-        if let Some(d) = defs.get(n)
-            && !root_sub
-        {
-            walk(&d.body, &mut out);
+    let mut out = HashMap::new();
+    for (n, set) in fresh_sets {
+        if let Some(d) = defs.get(n) {
+            walk(&d.body, set, &mut out);
         }
     }
     out

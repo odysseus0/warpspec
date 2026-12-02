@@ -10,7 +10,8 @@
 
 use crate::cv::{CV, EVAL_ERROR, R};
 use crate::stage::{
-    Bind, Cx, Env, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Gen, Kind, Level, SetX, V, bind, lookup,
+    Bind, Cx, Env, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Gen, Kind, Level, SetX, V, bind,
+    is_fresh, lookup,
 };
 use std::rc::Rc;
 use tla_mc::ast::{Ast, Bound, Def};
@@ -119,12 +120,7 @@ impl<'a> Gen<'a> {
             Ast::Ident(v) if primed && self.is_var(v) && lookup(env, v).is_none() => {
                 Some(v.clone())
             }
-            Ast::Ident(v)
-                if primed
-                    && br.fresh
-                    && self.abstract_vars.contains(v)
-                    && lookup(env, v).is_none() =>
-            {
+            Ast::Ident(v) if primed && is_fresh(&br.fresh, v) && lookup(env, v).is_none() => {
                 Some(v.clone())
             }
             Ast::Ident(n) => match lookup(env, n) {
@@ -144,7 +140,9 @@ impl<'a> Gen<'a> {
             // `P!__sub_v(k)` for `P(k) == INSTANCE M WITH v <- e`: the variable e names with the
             // instance's arguments; under ENABLED such a v is refused when primed (`Cx::fresh`)
             Ast::Apply(n, args)
-                if !br.fresh && self.abstract_vars.contains(n) && lookup(env, n).is_none() =>
+                if !is_fresh(&br.fresh, n)
+                    && self.abstract_vars.contains(n)
+                    && lookup(env, n).is_none() =>
             {
                 let (body, e) = self.user_call(env, n, args).ok()??;
                 self.target_at(br, &e, body, primed)
@@ -560,7 +558,7 @@ impl<'a> Gen<'a> {
                 let mut b = br;
                 let mut guards = Vec::new();
                 let (mut vars, mut exprs) = (Vec::new(), Vec::new());
-                self.unchanged_parts(env, x, b.fresh, &mut vars, &mut exprs);
+                self.unchanged_parts(env, x, &b.fresh, &mut vars, &mut exprs);
                 for v in vars {
                     let old = self.read_old(&mut b, &v)?;
                     match b.assigns.get(&v).cloned() {
