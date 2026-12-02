@@ -7,4 +7,7 @@ TypeOK == m \in [q : Nat] \cup [done : BOOLEAN]
 Init == m = [q |-> 0] /\ x = 0
 Next == m' = [done |-> TRUE] /\ x' = 1
 Bound == m.q >= 0 /\ x <= 0
+\* the same order holds when an operator names the field
+Key == "q"
+KeyBound == m[Key] >= 0 /\ x <= 0
 ==============================================================================

@@ -761,6 +761,10 @@
         {
           "path": "specs/regress/VariantConstraintOrder.cfg",
           "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/VariantConstraintKey.cfg",
+          "result": "evaluation error"
         }
       ]
     }

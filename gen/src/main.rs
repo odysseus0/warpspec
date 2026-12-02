@@ -739,9 +739,23 @@ fn reads_field(
     fields: &BTreeSet<String>,
     seen: &mut HashSet<String>,
 ) -> bool {
+    // a key written as a string or as an operator naming one
+    fn key<'k>(defs: &HashMap<String, &'k Def>, a: &'k Ast) -> Option<&'k str> {
+        match a {
+            Ast::Str(f) => Some(f),
+            Ast::Ident(n) => defs
+                .get(n.as_str())
+                .filter(|d| d.params.is_empty())
+                .and_then(|d| key(defs, &d.body)),
+            _ => None,
+        }
+    }
     let here = match a {
         Ast::Field(_, f) => fields.contains(f),
-        Ast::App(_, args) => matches!(args.as_slice(), [Ast::Str(f)] if fields.contains(f)),
+        Ast::App(_, args) => match args.as_slice() {
+            [k] => key(defs, k).is_some_and(|f| fields.contains(f)),
+            _ => false,
+        },
         Ast::Ident(n) | Ast::Apply(n, _) => match defs.get(n.as_str()) {
             Some(d) if seen.insert(n.clone()) => reads_field(defs, &d.body, fields, seen),
             _ => false,
@@ -1052,13 +1066,18 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
         .for_each(|(_, t)| t.partial_fields(&mut partial));
     let mut ordered = false;
     for (a, env) in &con_conj {
+        let atom = g.bound_atom(env, a);
         if !ordered
-            && let Some((path, is_len, lo, hi)) = g.bound_atom(env, a)
+            && let Some((path, is_len, lo, hi)) = atom.clone()
             && Gen::apply_bound(&mut types, &path, is_len, lo, hi, true)
         {
             continue;
         }
-        ordered |= !partial.is_empty() && reads_field(&g.defs, a, &partial, &mut HashSet::new());
+        let variant = atom.is_some_and(|((v, path), ..)| {
+            types.iter().any(|(n, t)| *n == v && t.reads_variant(&path))
+        });
+        ordered |= variant
+            || (!partial.is_empty() && reads_field(&g.defs, a, &partial, &mut HashSet::new()));
         residual.push((*a, env.clone()));
     }
     for (a, env) in &inv_conj {
@@ -2137,6 +2156,13 @@ mod tests {
                 "vartyped",
                 main("", "m # (CHOOSE p \\in P : TRUE)"),
                 cfg.replace("{p1, p2}", "{a_1, a_2}"),
+                "which TLC stops on",
+            ),
+            // TLC types a model value by its first character whatever that is
+            (
+                "vardigit",
+                main("", "m # (CHOOSE p \\in P : TRUE)"),
+                cfg.replace("{p1, p2}", "{1_x, 2_x}"),
                 "which TLC stops on",
             ),
             // TLC: tests "val" \in Nat, its error, before it reaches the names x and z
