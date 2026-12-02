@@ -460,3 +460,101 @@ fn modules_after_the_root_come_from_the_root_file() {
         )]
     );
 }
+
+/// One error: phase, module, the error's first line and column, and the message
+type ErrorAt<'a> = (Phase, &'a str, Option<(u32, u32)>, &'a str);
+
+/// SANY's errors for the multi-file specs under `tests/fixtures/sema/load`, each checked from
+/// its `M.tla`
+const SANY_LOAD_CASES: &[(&str, &[ErrorAt])] = &[
+    // the inner modules of an extended file are visible to the modules that extend it
+    ("InheritedInner", &[]),
+    // a malformed local module shadows the standard one, and its bad byte is a lexical error
+    (
+        "BadByte",
+        &[(
+            Phase::Parse,
+            "Naturals",
+            Some((2, 6)),
+            "lexical error: unexpected character '\u{fffd}'",
+        )],
+    ),
+    // every module is generated, so each one's errors are reported
+    (
+        "EveryModule",
+        &[
+            (
+                Phase::Semantic,
+                "BadOne",
+                Some((2, 6)),
+                "Unknown operator: `U1'.",
+            ),
+            (
+                Phase::Semantic,
+                "BadTwo",
+                Some((2, 6)),
+                "Unknown operator: `U2'.",
+            ),
+            (
+                Phase::Semantic,
+                "M",
+                Some((3, 6)),
+                "Unknown operator: `U3'.",
+            ),
+        ],
+    ),
+    // a bare bracket is a semantic error in its place, after an earlier one
+    (
+        "BracketAfterError",
+        &[
+            (
+                Phase::Semantic,
+                "M",
+                Some((2, 6)),
+                "Unknown operator: `Undefined'.",
+            ),
+            (
+                Phase::Semantic,
+                "M",
+                Some((3, 6)),
+                "Unsupported expression type `['.",
+            ),
+        ],
+    ),
+    // and a missing module stops loading before the semantic pass reaches it
+    (
+        "MissingBeforeBracket",
+        &[(
+            Phase::Load,
+            "M",
+            None,
+            "cannot find source file for module NoSuchModule imported in module M",
+        )],
+    ),
+];
+
+#[test]
+fn multi_file_specs_load_and_fail_like_sany() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sema/load");
+    let mut mismatches = Vec::new();
+    for &(case, expected) in SANY_LOAD_CASES {
+        let checked = check_file(&dir.join(case).join("M.tla"), &Library::new(Vec::new()));
+        let got: Vec<ErrorAt> = checked
+            .errors()
+            .iter()
+            .map(|e| {
+                (
+                    e.phase,
+                    e.module.as_str(),
+                    e.range.map(|r| (r.begin_line, r.begin_col)),
+                    e.message.as_str(),
+                )
+            })
+            .collect();
+        if got != expected {
+            mismatches.push(format!("{case}:\n  sany {expected:?}\n  rust {got:?}"));
+        }
+        assert_eq!(checked.accepted(), expected.is_empty(), "{case}");
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}

@@ -34,8 +34,29 @@ pub struct ParseError {
 
 pub type PResult<T> = Result<T, ParseError>;
 
-/// Parses the outermost module in `src`
+/// Parses the outermost module in `src`, failing on the first error SANY reports for it,
+/// including the semantic errors of constructs SANY's parser accepts
 pub fn parse(src: &str) -> PResult<Module> {
+    let parsed = parse_tree(src)?;
+    match parsed.semantic {
+        Some(error) => Err(error),
+        None => Ok(parsed.module),
+    }
+}
+
+/// A module whose syntax SANY's parser accepts
+pub struct Parsed {
+    /// The outermost module
+    pub module: Module,
+    /// The first error SANY's semantic pass reports for a construct in the tree that its
+    /// parser accepts, such as a bare bracket; the semantic pass reports it again, in order
+    /// with its other errors, when it reaches the construct
+    pub semantic: Option<ParseError>,
+}
+
+/// Parses the outermost module in `src`, keeping the constructs SANY's parser accepts and its
+/// semantic pass rejects in the tree
+pub fn parse_tree(src: &str) -> PResult<Parsed> {
     let lexed = lex(src);
     let mut parser = Parser {
         src,
@@ -55,10 +76,10 @@ pub fn parse(src: &str) -> PResult<Module> {
     parser.belch_def();
     let result = parser.module();
     let Some(lex_error) = lexed.error else {
-        return match (result, parser.deferred) {
-            (Ok(_), Some(deferred)) => Err(deferred.error),
-            (result, _) => result,
-        };
+        return result.map(|module| Parsed {
+            module,
+            semantic: parser.deferred.map(|deferred| deferred.error),
+        });
     };
     match result {
         // the parser failed without looking at the bad text, so SANY's on-demand lexer never

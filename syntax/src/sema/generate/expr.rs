@@ -256,9 +256,15 @@ impl Generator<'_> {
                 action,
             } => {
                 let s = self.generate_expression(sub, cm)?;
-                let a = self.generate_expression(action, cm)?;
+                let a = self.generate_arg_expr(action, cm)?;
                 let name = if *strong { op::SF } else { op::WF };
                 self.appl(name, vec![s, a], r)
+            }
+            ExprKind::BareBracket { open, .. } => {
+                // SANY's parser builds a function application with the `[` as its function,
+                // which `generateExpression` rejects without looking at the arguments
+                self.error(Some(*open), "Unsupported expression type `['.".to_owned());
+                return Ok(None);
             }
             ExprKind::Except(f, specs) => self.process_except(f, specs, r, cm)?,
             ExprKind::Let(items, body) => return self.process_let_in(items, body, r, cm),

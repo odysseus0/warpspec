@@ -78,6 +78,8 @@ pub fn check(path: &Path, library: &Library) -> Checked {
     let mut table = generate::ModuleTable::new(&mut graph);
     level::install_builtin_levels(&mut graph);
     let mut modules = Vec::new();
+    // like SANY, every module is generated even after one has errors, and only an aborted
+    // module stops the pass; level checking runs while no error has been found
     for file in &files {
         let Some(module) = generate::generate(&mut graph, &mut table, file, &mut report) else {
             break;
@@ -85,10 +87,6 @@ pub fn check(path: &Path, library: &Library) -> Checked {
         modules.push(module);
         if report.is_success() {
             level::check_module(&mut graph, module, &mut report);
-        }
-        // SANY stops after the first module with errors
-        if !report.is_success() {
-            break;
         }
     }
     let dump = report

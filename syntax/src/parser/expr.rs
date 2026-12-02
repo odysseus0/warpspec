@@ -459,7 +459,10 @@ impl<'a> Parser<'a> {
         self.last_op = Some(ops::fcn_op());
         Expr {
             range,
-            kind: ExprKind::Tuple(args),
+            kind: ExprKind::BareBracket {
+                open: open.range(),
+                args,
+            },
         }
     }
 
@@ -914,7 +917,7 @@ impl<'a> Parser<'a> {
                 kind: ExprKind::Fairness {
                     strong,
                     sub: Box::new(sub),
-                    action: Box::new(action),
+                    action: Box::new(OpOrExpr::Expr(action)),
                 },
             });
         }
@@ -923,25 +926,19 @@ impl<'a> Parser<'a> {
                 self.error_at(tok, "ill-structured fairness expression")
             }
             Hook::Args(mut args) if args.items.len() == 1 => {
-                let action = match args.items.pop().expect("one argument") {
-                    OpOrExpr::Expr(expr) => expr,
-                    // SANY's parser takes any argument here and its semantic pass rejects
-                    // an operator, so the error waits for the end of the parse
-                    other => {
-                        let range = other.range();
-                        self.defer_semantic(
-                            range,
-                            range,
-                            "an operator used where an expression is required",
-                        );
-                        Expr {
-                            range,
-                            kind: ExprKind::Tuple(Vec::new()),
-                        }
-                    }
-                };
+                let action = args.items.pop().expect("one argument");
+                // SANY's parser takes any argument here and its semantic pass rejects an
+                // operator, so the error waits for the end of the parse
+                if !matches!(action, OpOrExpr::Expr(_)) {
+                    let range = action.range();
+                    self.defer_semantic(
+                        range,
+                        range,
+                        "an operator used where an expression is required",
+                    );
+                }
                 Ok(Expr {
-                    range: span(tok.range(), action.range),
+                    range: span(tok.range(), action.range()),
                     kind: ExprKind::Fairness {
                         strong,
                         sub: Box::new(sub),

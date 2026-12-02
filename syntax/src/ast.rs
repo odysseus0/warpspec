@@ -524,8 +524,17 @@ pub enum ExprKind {
         strong: bool,
         /// The subscript
         sub: Box<Expr>,
-        /// The action
-        action: Box<Expr>,
+        /// The action, which SANY's parser lets be an operator that its semantic pass
+        /// then rejects
+        action: Box<OpOrExpr>,
+    },
+    /// `[e, ...]` with no function before it, which SANY's parser accepts as a function
+    /// application and its semantic pass rejects at the bracket
+    BareBracket {
+        /// The `[`
+        open: Range,
+        /// The bracketed expressions
+        args: Vec<Expr>,
     },
     /// `\E x \in S : P`, `\A x \in S : P`
     Quant {
