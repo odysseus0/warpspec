@@ -1903,6 +1903,7 @@ mod tests {
     use super::{Args, compile};
     use clap::Parser;
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// f[a] and f[b] get different integer encodings from the invariant, so permuting a and
     /// b can't copy bits between them; TLC counts 3/7/1 here, and copying gave 4/8/1
@@ -1951,7 +1952,11 @@ mod tests {
 
     /// Writes `files` (module name, body) and the cfg into a fresh directory and compiles Main
     fn compile_main(case: &str, files: &[(&str, &str)], cfg: &str) -> color_eyre::Result<()> {
-        let dir = std::env::temp_dir().join(format!("tla-gpu-gen-{case}-{}", std::process::id()));
+        // tests run in parallel and may reuse a case name, so each call gets its own directory
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("tla-gpu-gen-{case}-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (name, body) in files {
             let src = format!("---- MODULE {name} ----\n{body}\n====\n");
