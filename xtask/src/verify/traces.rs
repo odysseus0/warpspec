@@ -54,6 +54,10 @@ const FIXTURE_LOGS: &[(&str, &str)] = &[
         "regress/inv_bound_con_viol-w1.log",
     ),
     (
+        "specs/regress/InvBoundSeen.cfg",
+        "regress/inv_bound_seen-w1.log",
+    ),
+    (
         "specs/regress/TraceValues.cfg",
         "regress/trace_values-w1.log",
     ),

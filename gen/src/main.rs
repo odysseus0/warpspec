@@ -1257,6 +1257,13 @@ fn compile(
             })
             .unwrap_or_default(),
     };
+    // a CONSTRAINT conjunct checked at run time prunes a successor before its invariants
+    // are checked, where TLC checks them first; a successor widened past an invariant bound
+    // could then be pruned and its violation missed, so the bounds stay as written and such
+    // a successor stops the run as an overflow
+    if !residual.is_empty() {
+        types.iter_mut().for_each(|(_, t)| t.unclaim());
+    }
     for (n, t) in &mut types {
         if let Some(vals) = init_cvs.get(n) {
             t.fit_init(args.int_bits, n, vals, &mut notes);
@@ -1648,13 +1655,32 @@ fn generate(args: &Args) -> Result<(Model, Report)> {
             // staged with every invariant bound as written, which every explored state is
             // inside, the successors reach `reach` past them; generating again with the
             // bounds widened that far encodes those successors so their violation is
-            // checked. What the wider bounds let this run stage further, such as a value
-            // a universe lacks, comes only from expanding a state that violates an
-            // invariant, which the search never does, so its requests are dropped. The
-            // wider bounds can still fail a check the first run passed, such as a symmetry
-            // whose keys widened apart; then the bounds stay as written, and a successor
-            // past one stops the run as an overflow, as before widening
-            break match compile(args, &extra, &reach) {
+            // checked. A value such a successor stores into an inferred universe, as
+            // `seen' = {s'[2]}` does, grows it as before. The wider bounds can still fail a
+            // check the first run passed, such as a symmetry whose keys widened apart; then
+            // the bounds stay as written, and a successor past one stops the run as an
+            // overflow, as before widening
+            let mut wide_extra = extra.clone();
+            let mut wide_round = 0;
+            let wide = loop {
+                stage::WIDEN.with(|w| w.borrow_mut().clear());
+                let out = compile(args, &wide_extra, &reach);
+                let mut grew = false;
+                for (t, x) in stage::WIDEN.with(|w| w.take()) {
+                    grew |= wide_extra.entry(t).or_default().insert(x);
+                }
+                wide_round += 1;
+                if out.is_err() || !grew || wide_round > 64 {
+                    break out.and_then(|o| {
+                        if grew {
+                            bail!("inferred types still widening after 64 rounds")
+                        } else {
+                            Ok(o)
+                        }
+                    });
+                }
+            };
+            break match wide {
                 Ok(out) => out,
                 Err(e) => {
                     let (model, mut report) = res?;
@@ -2653,6 +2679,23 @@ mod tests {
         assert_eq!(fixture_types("InvBoundCon"), ["x: 0..3"]);
         // x + 1 reaches 2, inside CONSTRAINT x <= 5
         assert_eq!(fixture_types("InvBoundConViol"), ["x: 0..2"]);
+    }
+
+    #[test]
+    fn invariant_bounds_stay_under_a_runtime_constraint() {
+        // x \in 0..2 stays a runtime CONSTRAINT predicate, which prunes before invariants
+        // are checked, so widening Inv's x <= 1 would let it hide x = 3's violation
+        assert_eq!(fixture_types("InvBoundConPred"), ["x: 0..1"]);
+    }
+
+    #[test]
+    fn a_widened_successor_grows_inferred_universes() {
+        // s'[2] = 3 lies past TypeOK's 0..2, and seen' = {s'[2]} stores it in the same step,
+        // so seen's universe grows from 0..2 to 0..3
+        assert_eq!(
+            fixture_types("InvBoundSeen"),
+            ["s: Seq(0..3) cap 2[c]", "seen: subset of 4 values"]
+        );
     }
 
     #[test]

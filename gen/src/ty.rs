@@ -442,6 +442,24 @@ impl Ty {
         }
     }
 
+    /// Turns every invariant bound back into a plain encoding bound, so it is neither widened
+    /// nor moved out to Init's values and a value past it stops the run as an overflow
+    pub fn unclaim(&mut self) {
+        match self {
+            Ty::Int { lo_e, hi_e, .. } => {
+                for e in [lo_e, hi_e] {
+                    if matches!(e, Edge::Invariant(_)) {
+                        *e = Edge::Encoding;
+                    }
+                }
+            }
+            Ty::Rec(fs) => fs.iter_mut().for_each(|(_, t)| t.unclaim()),
+            Ty::Fun(kv) => kv.iter_mut().for_each(|(_, t)| t.unclaim()),
+            Ty::Seq { elem, .. } => elem.unclaim(),
+            Ty::Bool | Ty::Enum(_) | Ty::Set(_) => {}
+        }
+    }
+
     /// Moves each invariant bound past which one step of Next was staged to reach (`reach`,
     /// by leaf) out to that value, so a successor that violates the invariant there is
     /// encoded, checked and reported as a violation. A reach staging could not bound, or one
