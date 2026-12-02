@@ -433,20 +433,22 @@ impl<'a> Parser<'a> {
                     Unit::Separator
                 }
                 Tk::Kw(Kw::Variable) => {
-                    self.bump();
+                    let keyword = self.bump().range();
                     let mut names = vec![self.identifier()?];
                     while self.eat(Tk::Comma).is_some() {
                         names.push(self.identifier()?);
                     }
-                    Unit::Variables(names)
+                    let range = span(keyword, names[names.len() - 1].range);
+                    Unit::Variables { names, range }
                 }
                 Tk::Kw(Kw::Constant) => {
-                    self.bump();
+                    let keyword = self.bump().range();
                     let mut decls = vec![self.constant_decl()?];
                     while self.eat(Tk::Comma).is_some() {
                         decls.push(self.constant_decl()?);
                     }
-                    Unit::Constants(decls)
+                    let range = span(keyword, decls[decls.len() - 1].range);
+                    Unit::Constants { decls, range }
                 }
                 Tk::DefBreak => Unit::Def(self.definition()?),
                 Tk::Kw(Kw::Local) if self.kind_at(1) == Tk::DefBreak => {

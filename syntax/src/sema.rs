@@ -25,19 +25,26 @@ pub struct Report {
 }
 
 impl Report {
-    /// Records an error at `loc`, or in `module` when the node has no location
+    /// Records an error at `loc`, or in `module` when the node has no location; like SANY's
+    /// `Errors.addMessage`, a message already recorded at the same place is dropped
     pub fn error(&mut self, phase: Phase, module: &str, loc: Option<&Loc>, message: String) {
-        self.errors.push(diagnostic(phase, module, loc, message));
+        push_new(&mut self.errors, diagnostic(phase, module, loc, message));
     }
 
-    /// Records a warning
+    /// Records a warning, dropping a repeat as [`Report::error`] does
     pub fn warning(&mut self, phase: Phase, module: &str, loc: Option<&Loc>, message: String) {
-        self.warnings.push(diagnostic(phase, module, loc, message));
+        push_new(&mut self.warnings, diagnostic(phase, module, loc, message));
     }
 
     /// SANY's `isSuccess`: no errors so far
     pub fn is_success(&self) -> bool {
         self.errors.is_empty()
+    }
+}
+
+fn push_new(list: &mut Vec<Diagnostic>, diagnostic: Diagnostic) {
+    if !list.contains(&diagnostic) {
+        list.push(diagnostic);
     }
 }
 

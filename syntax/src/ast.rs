@@ -45,9 +45,19 @@ pub struct Decl {
 #[derive(Clone, Debug)]
 pub enum Unit {
     /// `VARIABLES x, y`
-    Variables(Vec<Ident>),
+    Variables {
+        /// The declared names
+        names: Vec<Ident>,
+        /// From the keyword to the last name
+        range: Range,
+    },
     /// `CONSTANTS N, F(_)`
-    Constants(Vec<Decl>),
+    Constants {
+        /// The declarations
+        decls: Vec<Decl>,
+        /// From the keyword to the last declaration
+        range: Range,
+    },
     /// `RECURSIVE F(_)`
     Recursive(Vec<Decl>),
     /// An operator, function or named-instance definition
@@ -389,8 +399,17 @@ pub struct PathElem {
     /// The selector
     pub kind: PathKind,
     /// The parenthesized arguments after it, when it has some
-    pub args: Option<Vec<OpOrExpr>>,
+    pub args: Option<OpArgs>,
     /// The selector and its arguments
+    pub range: Range,
+}
+
+/// SANY's `N_OpArgs`: a parenthesized argument list `(a, b)`
+#[derive(Clone, Debug)]
+pub struct OpArgs {
+    /// The arguments in order
+    pub items: Vec<OpOrExpr>,
+    /// From `(` to `)`
     pub range: Range,
 }
 

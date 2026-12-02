@@ -197,6 +197,7 @@ impl Node {
                 OpDefKind::BuiltIn => kind::BUILT_IN,
                 OpDefKind::UserDefined => kind::USER_DEFINED_OP,
                 OpDefKind::ModuleInstance => kind::MODULE_INSTANCE,
+                OpDefKind::NumberedProofStep => kind::NUMBERED_PROOF_STEP,
             },
             NodeKind::OpDecl(decl) => decl.kind,
             NodeKind::FormalParam(_) => kind::FORMAL_PARAM,
@@ -259,6 +260,9 @@ pub enum OpDefKind {
     UserDefined,
     /// `ModuleInstanceKind`: the name `I` of `I == INSTANCE M`
     ModuleInstance,
+    /// `NumberedProofStepKind`: the name of a numbered USE, HIDE, DEFINE or INSTANCE step,
+    /// which SANY puts in the symbol table so the step number resolves (`stepNode` is the step)
+    NumberedProofStep,
 }
 
 /// The level-checking results `OpDefNode` and `ThmOrAssumpDefNode` share (`AnyDefNode`)
@@ -348,12 +352,14 @@ pub struct Module {
     pub constant_decls: Vec<NodeId>,
     /// `getVariableDecls()`
     pub variable_decls: Vec<NodeId>,
-    /// `getOpDefs()`: the user-defined and module-instance `OpDefNode`s of the context, in
-    /// definition order
+    /// `getOpDefs()`: the user-defined `OpDefNode`s of the context (no built-ins or module
+    /// instance names), in definition order
     pub op_defs: Vec<NodeId>,
     /// `getThmOrAssDefs()`
     pub thm_or_ass_defs: Vec<NodeId>,
-    /// `getInnerModules()`
+    /// The modules nested in this module's body, in order (the `ModuleNode`s of
+    /// `getDefinitions()`, which the XML export walks; `getInnerModules()` would also list the
+    /// inner modules of extended modules, which are level-checked with those modules)
     pub mod_defs: Vec<NodeId>,
     /// `getInstances()`
     pub instantiations: Vec<NodeId>,
@@ -594,6 +600,7 @@ pub struct NonLeafProof {
 /// `DefStepNode`
 #[derive(Clone, Debug)]
 pub struct DefStep {
+    /// The step's number, empty for an unnumbered step (SANY's `null`)
     pub step_number: Rc<str>,
     pub defs: Vec<NodeId>,
 }

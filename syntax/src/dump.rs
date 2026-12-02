@@ -62,6 +62,7 @@ fn entry_tag(node: &Node) -> Option<&'static str> {
             OpDefKind::BuiltIn => "BuiltInKind",
             OpDefKind::UserDefined => "UserDefinedOpKind",
             OpDefKind::ModuleInstance => "ModuleInstanceKind",
+            OpDefKind::NumberedProofStep => "NumberedProofStepKind",
         },
         NodeKind::OpDecl(_) => "OpDeclNode",
         NodeKind::FormalParam(_) => "FormalParamNode",
@@ -214,6 +215,8 @@ impl Walk<'_> {
                             kids.push("(local)".to_owned());
                         }
                     }
+                    // a DEF list may name a DEFINE step by number; only its name is rendered
+                    OpDefKind::NumberedProofStep => {}
                 }
             }
             NodeKind::OpDecl(decl) => {

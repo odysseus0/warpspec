@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use crate::ast::{
-    ExceptComponent, ExceptSpec, Expr, ExprKind, GeneralId, Ident, LetItem, OpOrExpr, PathElem,
-    PathKind, Quant, QuantBound,
+    ExceptComponent, ExceptSpec, Expr, ExprKind, GeneralId, Ident, LetItem, OpArgs, OpOrExpr,
+    PathElem, PathKind, Quant, QuantBound,
 };
 use crate::diag::{Phase, Range};
 use crate::lexer::{Bullet, Kw, OpClass, StepKind, Tk, Token};
@@ -817,7 +817,7 @@ impl<'a> Parser<'a> {
 
     /// `ReducedExpression`, also returning SANY's `FairnessHook`: the arguments of the last
     /// name of a `NoOpExtension`, which `WF_v(A)` lexes as `v(A)`
-    fn reduced_expression_hooked(&mut self) -> PResult<(Expr, Option<Vec<OpOrExpr>>)> {
+    fn reduced_expression_hooked(&mut self) -> PResult<(Expr, Option<OpArgs>)> {
         match self.kind() {
             Tk::Ident => {
                 let start = self.peek().range();
@@ -919,8 +919,8 @@ impl<'a> Parser<'a> {
         }
         match hook {
             None => self.error_at(tok, "ill-structured fairness expression"),
-            Some(mut args) if args.len() == 1 => {
-                let action = match args.pop().expect("one argument") {
+            Some(mut args) if args.items.len() == 1 => {
+                let action = match args.items.pop().expect("one argument") {
                     OpOrExpr::Expr(expr) => expr,
                     // SANY's parser takes any argument here and its semantic pass rejects
                     // an operator, so the error waits for the end of the parse
@@ -950,14 +950,15 @@ impl<'a> Parser<'a> {
     }
 
     /// `OpArgs`: `( OpOrExpr, ... )`
-    pub(super) fn op_args(&mut self) -> PResult<(Vec<OpOrExpr>, Range)> {
-        self.expect(Tk::LParen, "(")?;
-        let mut args = vec![self.op_or_expr()?];
+    pub(super) fn op_args(&mut self) -> PResult<(OpArgs, Range)> {
+        let open = self.expect(Tk::LParen, "(")?;
+        let mut items = vec![self.op_or_expr()?];
         while self.eat(Tk::Comma).is_some() {
-            args.push(self.op_or_expr()?);
+            items.push(self.op_or_expr()?);
         }
-        let close = self.expect(Tk::RParen, ")")?;
-        Ok((args, close.range()))
+        let close = self.expect(Tk::RParen, ")")?.range();
+        let range = span(open.range(), close);
+        Ok((OpArgs { items, range }, close))
     }
 
     /// Whether `OpArgs` starts here under JavaCC's LOOKAHEAD(2): `(` and a token that can
@@ -1171,6 +1172,7 @@ fn label_shape(expr: &Expr) -> Option<(Ident, Vec<Ident>)> {
     let params = match &elem.args {
         None => Vec::new(),
         Some(args) => args
+            .items
             .iter()
             .map(|arg| match arg {
                 OpOrExpr::Expr(Expr {
