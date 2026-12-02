@@ -771,6 +771,24 @@
           "result": "evaluation error"
         }
       ]
+    },
+    {
+      "path": "specs/regress/VariantConstraintLocal.tla",
+      "models": [
+        {
+          "path": "specs/regress/VariantConstraintLocal.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/ConstraintErrorOrder.tla",
+      "models": [
+        {
+          "path": "specs/regress/ConstraintErrorOrder.cfg",
+          "result": "evaluation error"
+        }
+      ]
     }
   ]
 }

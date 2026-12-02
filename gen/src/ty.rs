@@ -347,17 +347,6 @@ impl Ty {
         })
     }
 
-    /// Whether some value of this type is a variant record, at any depth
-    pub fn has_variant(&self) -> bool {
-        match self {
-            Ty::Var { .. } => true,
-            Ty::Rec(fs) => fs.iter().any(|(_, t)| t.has_variant()),
-            Ty::Fun(kv) => kv.iter().any(|(_, t)| t.has_variant()),
-            Ty::Seq { elem, .. } => elem.has_variant(),
-            Ty::Int { .. } | Ty::Bool | Ty::Enum(_) | Ty::Set(_) => false,
-        }
-    }
-
     /// Whether the path reads a field of a variant record, which a value may lack: TLC stops
     /// on reading it there, so a bound on it is no bound on the packed field
     pub fn reads_variant(&self, path: &[Step]) -> bool {

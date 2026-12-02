@@ -108,6 +108,8 @@ pub struct Cx {
     /// How many checks were raised through `check`, and how many were pushed past it
     pub raised: usize,
     pub unlogged: usize,
+    /// How many checks of TLC's evaluation errors were raised, merged or not
+    pub errors_raised: usize,
     /// The temp holding each conjunction of conds a check was guarded by
     pub guard_tmps: HashMap<String, String>,
     /// The temp already bound to each `type = expr` on this branch, so a repeat reuses it
@@ -846,6 +848,9 @@ impl<'a> Gen<'a> {
     /// Records that `ok` must hold when `guard` does, merged into the check of the same
     /// condition when there is one (and at the same guard prefix for `Kind::Error`)
     fn add_check(&self, cx: &mut Cx, guard: Option<String>, ok: String, kind: Kind) {
+        if kind == Kind::Error {
+            cx.errors_raised += 1;
+        }
         let render = |g: &Option<String>| match g {
             None => ok.clone(),
             Some(g) => format!("!{g} || ({ok})"),
