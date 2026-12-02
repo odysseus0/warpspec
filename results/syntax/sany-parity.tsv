@@ -728,6 +728,8 @@ syntax/tests/fixtures/sema/load/EveryModule/M.tla	reject	reject	agree	-	sany: li
 syntax/tests/fixtures/sema/load/InheritedInner/M.tla	accept	accept	agree	same	
 syntax/tests/fixtures/sema/load/InheritedInner/Outer.tla	accept	accept	agree	same	
 syntax/tests/fixtures/sema/load/MissingBeforeBracket/M.tla	reject	reject	agree	-	sany: In module M | Cannot find source file for module NoSuchModule imported in module M. || rust: load error in module M: cannot find source file for module NoSuchModule imported in module M
+syntax/tests/fixtures/sema/load/OtherParams/M.tla	accept	accept	agree	same	
+syntax/tests/fixtures/sema/load/OtherParams/Other.tla	accept	accept	agree	same	
 third_party/CommunityModules/.smoke/SmokeBagsExt.tla	reject	reject	agree	-	sany: In module SmokeBagsExt | Cannot find source file for module BagsExtTests imported in module SmokeBagsExt. || rust: load error in module SmokeBagsExt: cannot find source file for module BagsExtTests imported in module SmokeBagsExt
 third_party/CommunityModules/.smoke/SmokeBagsExtTests.tla	reject	reject	agree	-	sany: In module SmokeBagsExtTests | Cannot find source file for module BagsExtTests imported in module SmokeBagsExtTests. || rust: load error in module SmokeBagsExtTests: cannot find source file for module BagsExtTests imported in module SmokeBagsExtTests
 third_party/CommunityModules/.smoke/SmokeBitwise.tla	reject	reject	agree	-	sany: In module SmokeBitwise | Cannot find source file for module BitwiseTests imported in module SmokeBitwise. || rust: load error in module SmokeBitwise: cannot find source file for module BitwiseTests imported in module SmokeBitwise
