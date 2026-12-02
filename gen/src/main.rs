@@ -1998,6 +1998,51 @@ mod tests {
         }
     }
 
+    /// A runtime choice between sets whose elements differ in shape is refused: TLC orders
+    /// such elements by size first and equates a record with a function on its field names,
+    /// which the bitset's universe does not
+    #[test]
+    fn runtime_sets_of_mixed_shapes_are_refused() {
+        let behavior = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        let cases: &[Case] = &[
+            // TLC: {[a |-> 0], [i \in {"a"} |-> 0]} has one element, so s takes 2 values
+            (
+                "recfun",
+                &[(
+                    "Main",
+                    r#"EXTENDS Naturals
+VARIABLES x, s
+Init == x = 0 /\ s = {}
+Next == \E n \in {0, 1} : x' = x /\ s' = IF x = n THEN {[a |-> x], [i \in {"a"} |-> x]} ELSE {[a |-> 0]}
+Inv == TRUE"#,
+                )],
+                behavior,
+                "cannot select between",
+            ),
+            // TLC: CHOOSE takes <<1>> before <<0, 0>>, the shorter tuple first
+            (
+                "tuplelen",
+                &[(
+                    "Main",
+                    r#"EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+S == IF x = 0 THEN {<<x % 2, x % 2>>, <<(x % 2) + 1>>} ELSE {<<x % 2>>}
+Inv == (CHOOSE t \in S : TRUE) = (IF x = 0 THEN <<x % 2, x % 2>> ELSE <<x % 2>>)"#,
+                )],
+                behavior,
+                "cannot select between",
+            ),
+        ];
+        for (case, files, cfg, want) in cases {
+            let err = compile_main(case, files, cfg)
+                .err()
+                .unwrap_or_else(|| panic!("{case} must be refused"));
+            assert!(format!("{err:?}").contains(want), "{case}: {err:?}");
+        }
+    }
+
     /// CommunityModules and TLCExt load from the generator itself when no --lib is given, and
     /// a module of the same name in the spec's directory replaces the built-in one
     #[test]

@@ -61,6 +61,51 @@ pub fn eval_error(m: String) -> String {
     format!("{EVAL_ERROR}{m}")
 }
 
+/// Whether `a` and `b` have the same shape: tuples of one length, records with the same
+/// fields, functions on the same domain and sets of one size, with elements alike in turn.
+/// Values of one shape compare as TLC compares them, by element in order; TLC orders
+/// values of different shapes by size first, and equates a record with a function on its
+/// field names, which the derived order and equality do not
+pub fn same_shape(a: &CV, b: &CV) -> bool {
+    let all = |xs: &[CV], ys: &[CV]| {
+        xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_shape(x, y))
+    };
+    match (a, b) {
+        (CV::Bool(_), CV::Bool(_))
+        | (CV::Int(_), CV::Int(_))
+        | (CV::Str(_), CV::Str(_))
+        | (CV::Model(_), CV::Model(_)) => true,
+        (CV::Tup(xs), CV::Tup(ys)) => all(xs, ys),
+        (CV::Rec(fs), CV::Rec(gs)) => {
+            fs.len() == gs.len()
+                && fs
+                    .iter()
+                    .zip(gs)
+                    .all(|((f, x), (g, y))| f == g && same_shape(x, y))
+        }
+        (CV::Fun(fs), CV::Fun(gs)) => {
+            fs.len() == gs.len()
+                && fs
+                    .iter()
+                    .zip(gs)
+                    .all(|((j, x), (k, y))| j == k && same_shape(x, y))
+        }
+        (CV::Set(xs), CV::Set(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .chain(ys)
+                    .all(|x| xs.first().or(ys.first()).is_some_and(|f| same_shape(f, x)))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `m` is an error TLC's evaluation reports too, made by `eval_error`
+pub fn is_eval_error(m: &str) -> bool {
+    m.starts_with(EVAL_ERROR)
+}
+
 impl CV {
     /// The rank of a value's kind, which orders values of different kinds: an untyped model
     /// value first, as TLC orders it before any other value, and tuples, records and

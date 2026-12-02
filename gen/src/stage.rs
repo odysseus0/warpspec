@@ -10,7 +10,7 @@
 //! Every runtime piece is bound to a fresh `let vN` in the current block, so code size
 //! stays linear in the spec; LLVM removes what a block doesn't use and merges repeats
 
-use crate::cv::{CV, R, Sym, Univ, set_eq};
+use crate::cv::{CV, R, Sym, Univ, is_eval_error, same_shape, set_eq};
 use crate::ty::{Lay, Layout, Ty};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1504,10 +1504,12 @@ impl<'a> Gen<'a> {
                 ));
                 self.select_set(cx, &cs, &a, &b, u)?
             }
-            // a set of runtime elements: a bitset over every value its elements may take
+            // a set of runtime elements: a bitset over every value its elements may take, in
+            // TLC's order only when they share one shape
             (C(CV::Set(_)) | Elems(_), C(CV::Set(_)) | Elems(_)) => {
                 let u = self
                     .elems_univ(&[&a, &b])
+                    .filter(|u| u.list.iter().all(|x| same_shape(&u.list[0], x)))
                     .ok_or_else(|| format!("cannot select between {a:?} and {b:?}"))?;
                 self.select_set(cx, &cs, &a, &b, u)?
             }
@@ -3591,7 +3593,7 @@ impl<'a> Gen<'a> {
     fn member_ev(&self, cx: &mut Cx, env: &Env<'a>, g: &V, body: &'a Ast) -> R<Option<V>> {
         match self.ev_after(cx, env, g, true, body) {
             Ok(v) => Ok(Some(v)),
-            Err(m) if m.starts_with(crate::cv::EVAL_ERROR) && matches!(g, V::B(_)) => {
+            Err(m) if is_eval_error(&m) && matches!(g, V::B(_)) => {
                 let ok = self.not(cx, g.clone())?;
                 self.check(cx, bv(&ok)?, Kind::Error);
                 Ok(None)
@@ -5746,7 +5748,23 @@ impl<'a> Gen<'a> {
                         cx.conds.push(format!("!{cs}"));
                         let y = self.ev(cx, env, b);
                         cx.conds.pop();
-                        self.select(cx, &cv, x?, y?)?
+                        // an arm TLC cannot evaluate is its error only in the states that
+                        // take it, so the other arm gives the value everywhere else
+                        match (x, y) {
+                            (Ok(x), Ok(y)) => self.select(cx, &cv, x, y)?,
+                            (Err(m), Ok(y)) if is_eval_error(&m) => {
+                                self.check(cx, format!("!{cs}"), Kind::Error);
+                                y
+                            }
+                            (Ok(x), Err(m)) if is_eval_error(&m) => {
+                                self.check(cx, cs, Kind::Error);
+                                x
+                            }
+                            (x, y) => {
+                                x?;
+                                y?
+                            }
+                        }
                     }
                 }
             }
@@ -5763,8 +5781,22 @@ impl<'a> Gen<'a> {
                     let ncv = self.not(cx, cv)?;
                     none_before = self.and(cx, none_before, ncv)?;
                 }
+                // an arm TLC cannot evaluate is its error only in the states that take it
+                let mut unevaluable = None;
+                let mut arm = |cx: &mut Cx, here: &V, x: &'a Ast| -> R<Option<V>> {
+                    match self.ev_after(cx, env, here, true, x) {
+                        Ok(v) => Ok(Some(v)),
+                        Err(m) if is_eval_error(&m) => {
+                            let ok = self.not(cx, here.clone())?;
+                            self.check(cx, bv(&ok)?, Kind::Error);
+                            unevaluable.get_or_insert(m);
+                            Ok(None)
+                        }
+                        Err(m) => Err(m),
+                    }
+                };
                 let mut acc = match other {
-                    Some(o) => Some(self.ev_after(cx, env, &none_before, true, o)?),
+                    Some(o) => arm(cx, &none_before, o)?,
                     None => {
                         let ok = self.not(cx, none_before.clone())?;
                         self.check(cx, bv(&ok)?, Kind::Error);
@@ -5775,11 +5807,19 @@ impl<'a> Gen<'a> {
                     if matches!(here, C(CV::Bool(false))) {
                         continue;
                     }
-                    let v = self.ev_after(cx, env, &here, true, x)?;
+                    let Some(v) = arm(cx, &here, x)? else {
+                        continue;
+                    };
                     acc = Some(match acc {
                         None => v,
                         Some(rest) => self.select(cx, &c, v, rest)?,
                     });
+                }
+                if acc.is_none()
+                    && let Some(m) = unevaluable
+                {
+                    // every arm that can be taken is TLC's error, as is taking none
+                    return Err(m);
                 }
                 match acc {
                     Some(v) => v,
@@ -6533,7 +6573,7 @@ impl<'a> Gen<'a> {
             cx.conds.pop();
             // a member TLC could not evaluate f on is its error, when the value is that member
             let v = match v {
-                Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                Err(m) if is_eval_error(&m) => {
                     self.check(cx, format!("{c} != {i}"), Kind::Error);
                     continue;
                 }

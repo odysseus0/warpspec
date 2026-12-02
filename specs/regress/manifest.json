@@ -770,6 +770,22 @@
           "result": "evaluation error: Inv"
         }
       ]
+    },
+    {
+      "path": "specs/regress/EmptyApplyArm.tla",
+      "models": [
+        {
+          "path": "specs/regress/EmptyApplyArm.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 3,
+          "stateDepth": 2
+        },
+        {
+          "path": "specs/regress/EmptyApplyArmReached.cfg",
+          "result": "evaluation error"
+        }
+      ]
     }
   ]
 }
