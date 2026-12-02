@@ -26,6 +26,9 @@ TypeOK == /\ mom \in [Nodes -> Nodes]
 
 Init == /\ mom = [n \in Nodes |-> n]
         /\ dist = [n \in Nodes |-> IF n = Root THEN 0 ELSE MaxCardinality]
+        \* oracle copy: the corpus Init's {E \in SUBSET (SUBSET Nodes) : \A e \in E : Cardinality(e) = 2}
+        \* rewritten to the same set, which TLC enumerates without listing SUBSET (SUBSET Nodes);
+        \* the comment below the spec describes the original
         /\ Edges \in SUBSET {e \in SUBSET Nodes : Cardinality(e) = 2}
            (****************************************************************)
            (* SUBSET S is the set of all subsets of a set S.  Thus, this   *)

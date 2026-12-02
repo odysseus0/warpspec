@@ -9,5 +9,5 @@ Init == s \in {E \in SUBSET (1..21) : \A e \in E : e % 7 = 0}
 
 Next == \E x \in s : s' = s \ {x}
 
-Inv == Cardinality(s) <= 3
+Inv == s \subseteq {7, 14, 21} /\ Cardinality(s) <= 3
 =============================================================================

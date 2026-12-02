@@ -43,6 +43,9 @@ pub enum Sym {
 
 pub type R<T> = Result<T, String>;
 
+/// The most elements a set may have for its SUBSET to be listed
+pub const MAX_SUBSET_BASE: usize = 20;
+
 /// The start of a message for an error TLC's evaluation reports too, such as applying a
 /// function outside its domain, as opposed to something the generator cannot lower
 pub const EVAL_ERROR: &str = "evaluation error: ";
@@ -215,7 +218,7 @@ impl CV {
                 }
                 Sym::Subset(s) => {
                     let base = s.elems()?;
-                    if base.len() > 20 {
+                    if base.len() > MAX_SUBSET_BASE {
                         return Err(format!(
                             "SUBSET of {} elements is too large to enumerate",
                             base.len()

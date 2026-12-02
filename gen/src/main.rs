@@ -1999,23 +1999,33 @@ mod tests {
     }
 
     /// `{E \in SUBSET Y : \A e \in E : P}` becomes `SUBSET {e \in Y : P}` only when P cannot
-    /// read E, so a predicate on the whole subset still has to enumerate it
+    /// read E and is a Boolean that raises nothing on each member of Y, so any other predicate
+    /// still has to enumerate the subsets
     #[test]
     fn subset_filter_reads_only_members() {
         let cfg = "INIT Init\nNEXT Next\n";
         let main = |pred: &str| {
             format!(
-                "EXTENDS Naturals\nVARIABLE s\nInit == s \\in {{E \\in SUBSET (1..21) : \\A e \\in E : {pred}}}\nNext == s' = s"
+                "EXTENDS Naturals, TLC\nVARIABLE s\nInit == s \\in {{E \\in SUBSET (1..21) : \\A e \\in E : {pred}}}\nNext == s' = s"
             )
         };
         compile_main("subsetmembers", &[("Main", &main("e % 7 = 0"))], cfg)
             .expect("a predicate on members is SUBSET of the members that satisfy it");
-        let err = compile_main("subsetwhole", &[("Main", &main("e \\in E"))], cfg)
-            .expect_err("a predicate reading the subset is not rewritten");
-        assert!(
-            format!("{err:?}").contains("too large to enumerate"),
-            "{err:?}"
-        );
+        // TLC: a membership test evaluates P only on the members of the set tested, so an
+        // error P raises on some other member of Y is never reached; and a predicate that
+        // is not a Boolean is TLC's error, not a false one
+        for (case, pred) in [
+            ("subsetwhole", "e \\in E"),
+            ("subsetassert", "Assert(e # 2, \"e = 2\")"),
+            ("subsetint", "e"),
+        ] {
+            let err = compile_main(case, &[("Main", &main(pred))], cfg)
+                .expect_err("only a Boolean predicate on members that raises nothing is rewritten");
+            assert!(
+                format!("{err:?}").contains("too large to enumerate"),
+                "{case}: {err:?}"
+            );
+        }
     }
 
     /// CommunityModules and TLCExt load from the generator itself when no --lib is given, and

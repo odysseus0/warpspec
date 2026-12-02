@@ -5016,9 +5016,11 @@ impl<'a> Gen<'a> {
 
     /// `{E \in SUBSET Y : \A e \in E : P}`, where P does not name E, as `SUBSET {e \in Y : P}`:
     /// a subset of Y has only members satisfying P exactly when it is a subset of the members of
-    /// Y that do, and TLC evaluates P on every member of Y either way, through the singletons.
-    /// Taken only when Y is a constant set whose SUBSET is too large to list, which the filter
-    /// would otherwise enumerate, and P is constant on it
+    /// Y that do. Taken only when Y is a listed constant set whose SUBSET is too large to list,
+    /// which the filter would otherwise enumerate. TLC evaluates P on every member of Y when it
+    /// enumerates the filter, through the singletons, but a membership test evaluates P only on
+    /// the members of the set tested, so P must also be a constant Boolean that raises nothing
+    /// on each member of Y
     fn subset_filter(
         &self,
         cx: &mut Cx,
@@ -5044,21 +5046,26 @@ impl<'a> Gen<'a> {
         let V::C(base) = self.ev(cx, env, y)? else {
             return Ok(None);
         };
-        if base.elems().is_err() || CV::Sym(Box::new(Sym::Subset(base))).elems().is_ok() {
+        let Ok(ys) = base.elems() else {
+            return Ok(None);
+        };
+        if ys.len() <= crate::cv::MAX_SUBSET_BASE {
             return Ok(None);
         }
-        let members: &'a Ast = Box::leak(Box::new(Ast::SetFilter(
-            Box::new(Bound {
-                names: vec![elem.clone()],
-                tuple: false,
-                set: (**y).clone(),
-            }),
-            body.clone(),
-        )));
-        Ok(match self.ev(cx, env, members)? {
-            V::C(c @ CV::Set(_)) => Some(V::C(CV::Sym(Box::new(Sym::Subset(c))))),
-            _ => None,
-        })
+        let mut keep = Vec::new();
+        for x in ys {
+            // a probe, so evaluating P leaves no checks or memos behind
+            let mut probe = cx.clone();
+            let (n, ne) = (probe.checks.len(), probe.err_at.len());
+            let env2 = bind(env, elem, Bind::Val(V::C(x.clone())));
+            let quiet = |p: &Cx| p.checks.len() == n && p.err_at.len() == ne;
+            match self.ev(&mut probe, &env2, body) {
+                Ok(V::C(CV::Bool(true))) if quiet(&probe) => keep.push(x),
+                Ok(V::C(CV::Bool(false))) if quiet(&probe) => {}
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(V::C(CV::Sym(Box::new(Sym::Subset(CV::set(keep)))))))
     }
 
     /// Raises TLC's error for a runtime argument outside a function's domain `dom`: a range
