@@ -2,7 +2,7 @@
 //! and the `warpspec-syntax` front end over every TLA+ module in the repo and compares their
 //! accept/reject verdicts and, for modules both accept, the normalized semantic dumps
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -34,6 +34,13 @@ pub const LIBRARY: &[&str] = &["third_party/CommunityModules/modules", "tools/tl
 
 /// The parity TSV's header
 pub const HEADER: &str = "file\tsany\trust\tverdict\tstructure\tdetail";
+
+/// The header `syntax/parity-known.tsv` must start with
+pub const KNOWN_HEADER: &str = "file\tsany\trust\tstructure\treason";
+
+/// The banner SANY prints before it reads anything, which tells a SANY verdict apart from a
+/// JVM that never got as far as running it
+const SANY_BANNER: &str = "SANY2 Version";
 
 /// Options for [`sany_parity`]
 #[derive(Debug)]
@@ -67,15 +74,38 @@ enum SanyVerdict {
     Accept,
     Reject,
     Timeout,
+    /// The JVM or SANY failed before giving a verdict, so it can never agree with ours
+    Error,
 }
 
 impl SanyVerdict {
+    const ALL: [Self; 4] = [Self::Accept, Self::Reject, Self::Timeout, Self::Error];
+
     fn label(self) -> &'static str {
         match self {
             Self::Accept => "accept",
             Self::Reject => "reject",
             Self::Timeout => "timeout",
+            Self::Error => "error",
         }
+    }
+
+    fn parse(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.label() == label)
+    }
+}
+
+/// How SANY's exit status and output map to a verdict: only exit 0 accepts and only 4 (a
+/// semantic or level error) and 255 (a parse error or a missing module) reject; any other exit,
+/// a signal (`code` is `None`) or output without SANY's banner means it never judged the module
+fn classify(code: Option<i32>, output: &str) -> SanyVerdict {
+    if !output.contains(SANY_BANNER) {
+        return SanyVerdict::Error;
+    }
+    match code {
+        Some(0) => SanyVerdict::Accept,
+        Some(4 | 255) => SanyVerdict::Reject,
+        _ => SanyVerdict::Error,
     }
 }
 
@@ -86,12 +116,84 @@ enum RustRun {
 }
 
 impl RustRun {
-    fn label(&self) -> &'static str {
+    fn verdict(&self) -> RustVerdict {
         match self {
-            Self::Accept(_) => "accept",
-            Self::Reject(_) => "reject",
-            Self::Panic(_) => "panic",
+            Self::Accept(_) => RustVerdict::Accept,
+            Self::Reject(_) => RustVerdict::Reject,
+            Self::Panic(_) => RustVerdict::Panic,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RustVerdict {
+    Accept,
+    Reject,
+    Panic,
+}
+
+impl RustVerdict {
+    const ALL: [Self; 3] = [Self::Accept, Self::Reject, Self::Panic];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Reject => "reject",
+            Self::Panic => "panic",
+        }
+    }
+
+    fn parse(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.label() == label)
+    }
+}
+
+/// How the two semantic dumps compared
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Structure {
+    /// Not both accepted, so there was nothing to compare
+    NotCompared,
+    Same,
+    Differ,
+    /// SANY accepted but its XML could not be produced or read
+    OracleError,
+}
+
+impl Structure {
+    const ALL: [Self; 4] = [
+        Self::NotCompared,
+        Self::Same,
+        Self::Differ,
+        Self::OracleError,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::NotCompared => "-",
+            Self::Same => "same",
+            Self::Differ => "differ",
+            Self::OracleError => "oracle-error",
+        }
+    }
+
+    fn parse(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.label() == label)
+    }
+}
+
+/// One `syntax/parity-known.tsv` entry: the exact outcome a module is expected to have, so a
+/// different mismatch in the same module still fails
+#[derive(Debug, PartialEq, Eq)]
+struct Known {
+    sany: SanyVerdict,
+    rust: RustVerdict,
+    structure: Structure,
+    reason: String,
+}
+
+impl Known {
+    fn matches(&self, sany: SanyVerdict, rust: RustVerdict, structure: Structure) -> bool {
+        self.sany == sany && self.rust == rust && self.structure == structure
     }
 }
 
@@ -100,7 +202,7 @@ impl RustRun {
 pub struct ParityRow {
     /// The module's path relative to the repo root
     pub file: String,
-    /// `accept`, `reject` or `timeout`
+    /// `accept`, `reject`, `timeout` or `error` when SANY failed to run
     pub sany: String,
     /// `accept`, `reject` or `panic`
     pub rust: String,
@@ -113,9 +215,9 @@ pub struct ParityRow {
 }
 
 impl ParityRow {
-    /// Whether this row is an unlisted mismatch
+    /// Whether this row is an unlisted mismatch or a SANY run that never gave a verdict
     pub fn is_failure(&self) -> bool {
-        self.verdict == "disagree"
+        self.verdict == "disagree" || self.sany == SanyVerdict::Error.label()
     }
 }
 
@@ -127,6 +229,14 @@ pub fn sany_parity(root: &Path, opts: &ParityOpts) -> Result<Vec<ParityRow>> {
     }
     let library: Vec<PathBuf> = LIBRARY.iter().map(|d| root.join(d)).collect();
     let files = select_files(root, opts)?;
+    if files.is_empty() {
+        // an empty sweep would write a bare header and pass, hiding a typo in `--only`
+        bail!(
+            "no modules selected (files: {:?}, --only: {:?})",
+            opts.files,
+            opts.only
+        );
+    }
     let known = known_mismatches(root)?;
     let cache = root.join("target/sany-cache");
     let out_dir = root.join("target/sany-parity");
@@ -137,6 +247,7 @@ pub fn sany_parity(root: &Path, opts: &ParityOpts) -> Result<Vec<ParityRow>> {
         jar: &jar,
         jar_stamp: stamp(&jar)?,
         library: &library,
+        library_stamp: library_stamp(&library)?,
         cache: &cache,
         no_cache: opts.no_cache,
         timeout: opts.timeout,
@@ -227,21 +338,60 @@ fn relative(root: &Path, file: &Path) -> String {
         .into_owned()
 }
 
-/// `syntax/parity-known.tsv`: `file\treason` rows for mismatches left on purpose
-fn known_mismatches(root: &Path) -> Result<BTreeMap<String, String>> {
+/// `syntax/parity-known.tsv`: after a [`KNOWN_HEADER`] row, `file\tsany\trust\tstructure\treason`
+/// rows for mismatches left on purpose; a row is `known` only when its SANY verdict, Rust verdict
+/// and structure all equal the listed ones. A missing file lists nothing
+fn known_mismatches(root: &Path) -> Result<BTreeMap<String, Known>> {
     let path = root.join("syntax/parity-known.tsv");
     let Ok(text) = fs::read_to_string(&path) else {
         return Ok(BTreeMap::new());
     };
-    Ok(text
-        .lines()
-        .skip(1)
-        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
-        .filter_map(|l| {
-            let (file, reason) = l.split_once('\t')?;
-            Some((file.to_owned(), reason.to_owned()))
-        })
-        .collect())
+    parse_known(&text).wrap_err_with(|| format!("reading {}", path.display()))
+}
+
+fn parse_known(text: &str) -> Result<BTreeMap<String, Known>> {
+    let mut lines = text.lines().enumerate();
+    match lines.next() {
+        Some((_, header)) if header == KNOWN_HEADER => {}
+        other => bail!(
+            "line 1 is {:?}, not the header {KNOWN_HEADER:?}",
+            other.map(|(_, l)| l)
+        ),
+    }
+    let mut known = BTreeMap::new();
+    for (i, line) in lines {
+        let n = i + 1;
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.splitn(5, '\t').collect();
+        let [file, sany, rust, structure, reason] = fields[..] else {
+            bail!("line {n} has {} fields, not 5", fields.len());
+        };
+        let Some(sany) = SanyVerdict::parse(sany) else {
+            bail!("line {n}: {sany:?} is not a SANY verdict");
+        };
+        // a SANY run that never judged the module is an oracle fault, never an expected outcome
+        if sany == SanyVerdict::Error {
+            bail!("line {n}: a SANY error cannot be listed as known");
+        }
+        let Some(rust) = RustVerdict::parse(rust) else {
+            bail!("line {n}: {rust:?} is not a Rust verdict");
+        };
+        let Some(structure) = Structure::parse(structure) else {
+            bail!("line {n}: {structure:?} is not a structure outcome");
+        };
+        let entry = Known {
+            sany,
+            rust,
+            structure,
+            reason: reason.to_owned(),
+        };
+        if known.insert(file.to_owned(), entry).is_some() {
+            bail!("line {n}: {file} is listed twice");
+        }
+    }
+    Ok(known)
 }
 
 fn stamp(path: &Path) -> Result<String> {
@@ -250,14 +400,45 @@ fn stamp(path: &Path) -> Result<String> {
         .modified()?
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
+        .as_nanos();
     Ok(format!("{}:{mtime}", meta.len()))
+}
+
+/// A hash of every module under the library directories (path, size and mtime), computed once
+/// per run because SANY resolves any module a spec extends or instantiates from there
+fn library_stamp(library: &[PathBuf]) -> Result<String> {
+    let mut hash = Sha256::new();
+    for dir in library {
+        hash.update(dir.as_os_str().as_encoded_bytes());
+        hash.update([0]);
+        let mut modules = Vec::new();
+        if dir.is_dir() {
+            walk(dir, &mut modules)?;
+        }
+        for module in modules {
+            hash.update(module.as_os_str().as_encoded_bytes());
+            hash.update([0]);
+            hash.update(stamp(&module)?.as_bytes());
+            hash.update([0]);
+        }
+        hash.update([1]);
+    }
+    Ok(hex(&hash.finalize()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
 }
 
 struct Oracle<'a> {
     jar: &'a Path,
     jar_stamp: String,
     library: &'a [PathBuf],
+    /// [`library_stamp`] of `library`
+    library_stamp: String,
     cache: &'a Path,
     no_cache: bool,
     timeout: Duration,
@@ -275,19 +456,21 @@ impl Oracle<'_> {
             return Ok(run);
         }
         let run = self.run_fresh(file)?;
-        fs::write(&cached, serde_json::to_string(&run)?)?;
+        // a failed JVM says nothing about the module, so the next run must try again
+        if run.verdict != SanyVerdict::Error {
+            fs::write(&cached, serde_json::to_string(&run)?)?;
+        }
         Ok(run)
     }
 
-    /// A hash of the jar, the library path, the file and every module beside it, which is
+    /// A hash of the jar, the library's modules, the file and every module beside it, which is
     /// where SANY finds the modules a spec extends before it looks in the library
     fn key(&self, file: &Path) -> Result<String> {
         let mut hash = Sha256::new();
         hash.update(self.jar_stamp.as_bytes());
-        for dir in self.library {
-            hash.update(dir.as_os_str().as_encoded_bytes());
-            hash.update([0]);
-        }
+        hash.update([0]);
+        hash.update(self.library_stamp.as_bytes());
+        hash.update([0]);
         hash.update(file.as_os_str().as_encoded_bytes());
         hash.update([0]);
         let dir = file.parent().unwrap_or(Path::new("."));
@@ -302,11 +485,7 @@ impl Oracle<'_> {
             hash.update(fs::read(&sibling).unwrap_or_default());
             hash.update([0]);
         }
-        let digest = hash.finalize();
-        Ok(digest.iter().fold(String::new(), |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        }))
+        Ok(hex(&hash.finalize()))
     }
 
     fn java(&self, file: &Path, main: &str) -> Command {
@@ -340,12 +519,17 @@ impl Oracle<'_> {
             }
             Waited::Done(c) => c,
         };
-        if !checked.status.success() {
-            return Ok(SanyRun {
-                verdict: SanyVerdict::Reject,
-                report: checked.both(),
-                xml: None,
-            });
+        let output = checked.both();
+        match classify(checked.status.code(), &output) {
+            SanyVerdict::Accept => {}
+            verdict => {
+                return Ok(SanyRun {
+                    verdict,
+                    // last, so the excerpt of a run with no error heading shows how it exited
+                    report: format!("{output}\n{}", checked.status),
+                    xml: None,
+                });
+            }
         }
 
         let mut export = self.java(file, "tla2sany.xml.XMLExporter");
@@ -421,15 +605,18 @@ fn compare(
     rel: &str,
     sany: &SanyRun,
     rust: &RustRun,
-    known: &BTreeMap<String, String>,
+    known: &BTreeMap<String, Known>,
     out_dir: &Path,
 ) -> Result<ParityRow> {
     let agree = matches!(
         (sany.verdict, rust),
         (SanyVerdict::Accept, RustRun::Accept(_)) | (SanyVerdict::Reject, RustRun::Reject(_))
     );
-    let mut structure = "-".to_owned();
+    let mut structure = Structure::NotCompared;
     let mut detail = match rust {
+        _ if sany.verdict == SanyVerdict::Error => {
+            format!("sany failed to run: {}", error_excerpt(&sany.report))
+        }
         RustRun::Reject(e) | RustRun::Panic(e) if sany.verdict == SanyVerdict::Accept => {
             format!("rust: {e}")
         }
@@ -439,18 +626,15 @@ fn compare(
         RustRun::Reject(e) => format!("sany: {} || rust: {e}", error_excerpt(&sany.report)),
         _ => String::new(),
     };
-    let mut same_structure = true;
     if let (Some(xml), RustRun::Accept(ours)) = (&sany.xml, rust) {
         let base = out_dir.join(rel.replace('/', "__"));
         match xml.as_ref().map(|x| sany_xml::render(x)) {
             Err(e) => {
-                same_structure = false;
-                structure = "oracle-error".to_owned();
+                structure = Structure::OracleError;
                 detail = e.clone();
             }
             Ok(Err(e)) => {
-                same_structure = false;
-                structure = "oracle-error".to_owned();
+                structure = Structure::OracleError;
                 detail = format!("{e:#}");
             }
             Ok(Ok(theirs)) => {
@@ -458,11 +642,10 @@ fn compare(
                 let (only_sany, only_rust) = multiset_diff(&theirs, ours);
                 let diff_path = base.with_extension("diff");
                 if only_sany.is_empty() && only_rust.is_empty() {
-                    structure = "same".to_owned();
+                    structure = Structure::Same;
                     let _ = fs::remove_file(diff_path);
                 } else {
-                    same_structure = false;
-                    structure = "differ".to_owned();
+                    structure = Structure::Differ;
                     detail = format!(
                         "-{} +{}: {} ~ {}",
                         only_sany.len(),
@@ -482,9 +665,13 @@ fn compare(
             }
         }
     }
+    let same_structure = matches!(structure, Structure::NotCompared | Structure::Same);
     let verdict = if agree && same_structure {
         "agree"
-    } else if known.contains_key(rel) {
+    } else if known
+        .get(rel)
+        .is_some_and(|k| k.matches(sany.verdict, rust.verdict(), structure))
+    {
         "known"
     } else {
         "disagree"
@@ -492,9 +679,9 @@ fn compare(
     Ok(ParityRow {
         file: rel.to_owned(),
         sany: sany.verdict.label().to_owned(),
-        rust: rust.label().to_owned(),
+        rust: rust.verdict().label().to_owned(),
         verdict: verdict.to_owned(),
-        structure,
+        structure: structure.label().to_owned(),
         detail: one_line(&detail),
     })
 }
@@ -549,7 +736,7 @@ fn write_tsv(path: &Path, rows: &[ParityRow]) -> Result<()> {
 
 fn summarize(
     rows: &[ParityRow],
-    known: &BTreeMap<String, String>,
+    known: &BTreeMap<String, Known>,
     sany_time: Duration,
     rust_total: Duration,
     rust_max: &(Duration, String),
@@ -575,13 +762,26 @@ fn summarize(
         println!(
             "  known {}: {}",
             r.file,
-            known.get(&r.file).map_or("", |s| s)
+            known.get(&r.file).map_or("", |k| k.reason.as_str())
         );
     }
-    let seen: HashSet<&str> = rows.iter().map(|r| r.file.as_str()).collect();
-    for file in known.keys().filter(|f| seen.contains(f.as_str())) {
-        if !listed.iter().any(|r| &r.file == file) {
-            println!("  stale known entry (now agrees): {file}");
+    for r in rows.iter().filter(|r| r.verdict != "known") {
+        let Some(k) = known.get(&r.file) else {
+            continue;
+        };
+        if r.verdict == "agree" {
+            println!("  stale known entry (now agrees): {}", r.file);
+        } else {
+            println!(
+                "  known entry does not match: {} lists sany={} rust={} {}, got sany={} rust={} {}",
+                r.file,
+                k.sany.label(),
+                k.rust.label(),
+                k.structure.label(),
+                r.sany,
+                r.rust,
+                r.structure
+            );
         }
     }
     println!("unlisted mismatches: {}", failures.len());
@@ -602,4 +802,207 @@ fn summarize(
         rust_max.0.as_secs_f64() * 1e3,
         rust_max.1
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File};
+    use std::time::{Duration, SystemTime};
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    const FILE: &str = "third_party/CommunityModules/tests/AllTests.tla";
+
+    fn known_table() -> BTreeMap<String, Known> {
+        parse_known(&format!(
+            "{KNOWN_HEADER}\n{FILE}\taccept\taccept\toracle-error\tXMLExporter cannot write U+000C\n"
+        ))
+        .unwrap()
+    }
+
+    fn accepted_without_xml() -> SanyRun {
+        SanyRun {
+            verdict: SanyVerdict::Accept,
+            report: String::new(),
+            xml: Some(Err("Invalid character 0xc".to_owned())),
+        }
+    }
+
+    #[test]
+    fn parses_known_entries() {
+        let known = known_table();
+        assert_eq!(
+            known.get(FILE),
+            Some(&Known {
+                sany: SanyVerdict::Accept,
+                rust: RustVerdict::Accept,
+                structure: Structure::OracleError,
+                reason: "XMLExporter cannot write U+000C".to_owned(),
+            })
+        );
+        // the old two-column format, an unknown label and a listed SANY error are all refused
+        assert!(parse_known(&format!("file\treason\n{FILE}\twhy\n")).is_err());
+        assert!(parse_known(&format!("{KNOWN_HEADER}\n{FILE}\twhy\n")).is_err());
+        assert!(parse_known(&format!("{KNOWN_HEADER}\n{FILE}\taccept\tok\t-\twhy\n")).is_err());
+        assert!(parse_known(&format!("{KNOWN_HEADER}\n{FILE}\terror\treject\t-\twhy\n")).is_err());
+    }
+
+    #[test]
+    fn known_entry_covers_only_its_listed_outcome() {
+        let known = known_table();
+        let out = tempdir().unwrap();
+
+        let listed = compare(
+            FILE,
+            &accepted_without_xml(),
+            &RustRun::Accept(Vec::new()),
+            &known,
+            out.path(),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                listed.sany.as_str(),
+                listed.rust.as_str(),
+                listed.structure.as_str(),
+                listed.verdict.as_str()
+            ),
+            ("accept", "accept", "oracle-error", "known")
+        );
+        assert!(!listed.is_failure());
+
+        // a rust reject in the same module is a different mismatch than the one listed
+        let other = compare(
+            FILE,
+            &accepted_without_xml(),
+            &RustRun::Reject("unknown operator".to_owned()),
+            &known,
+            out.path(),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                other.sany.as_str(),
+                other.rust.as_str(),
+                other.structure.as_str(),
+                other.verdict.as_str()
+            ),
+            ("accept", "reject", "-", "disagree")
+        );
+        assert!(other.is_failure());
+    }
+
+    #[test]
+    fn classifies_sany_exits() {
+        let banner = "****** SANY2 Version 2.2 created 08 July 2020\n";
+        let jvm = "Unrecognized VM option 'NoSuchVmOption'\n\
+                   Error: Could not create the Java Virtual Machine.\n";
+        assert_eq!(classify(Some(0), banner), SanyVerdict::Accept);
+        assert_eq!(classify(Some(4), banner), SanyVerdict::Reject);
+        assert_eq!(classify(Some(255), banner), SanyVerdict::Reject);
+        assert_eq!(classify(Some(1), jvm), SanyVerdict::Error);
+        assert_eq!(classify(Some(1), banner), SanyVerdict::Error);
+        assert_eq!(classify(Some(0), ""), SanyVerdict::Error);
+        assert_eq!(classify(Some(255), jvm), SanyVerdict::Error);
+        // killed by a signal
+        assert_eq!(classify(None, banner), SanyVerdict::Error);
+    }
+
+    #[test]
+    fn sany_error_never_agrees() {
+        let run = SanyRun {
+            verdict: SanyVerdict::Error,
+            report: "Error: Could not create the Java Virtual Machine.\nexit status: 1".to_owned(),
+            xml: None,
+        };
+        let out = tempdir().unwrap();
+        let row = compare(
+            "specs/A.tla",
+            &run,
+            &RustRun::Reject("parse error".to_owned()),
+            &BTreeMap::new(),
+            out.path(),
+        )
+        .unwrap();
+        assert_eq!(
+            (row.sany.as_str(), row.verdict.as_str()),
+            ("error", "disagree")
+        );
+        assert!(row.is_failure());
+        assert!(row.detail.starts_with("sany failed to run: "));
+    }
+
+    #[test]
+    fn cache_key_follows_library_modules() {
+        let dir = tempdir().unwrap();
+        let lib = dir.path().join("lib");
+        let spec = dir.path().join("spec");
+        fs::create_dir_all(lib.join("nested")).unwrap();
+        fs::create_dir_all(&spec).unwrap();
+        fs::write(lib.join("Lib.tla"), "---- MODULE Lib ----\nX == 1\n====\n").unwrap();
+        fs::write(
+            spec.join("A.tla"),
+            "---- MODULE A ----\nEXTENDS Lib\n====\n",
+        )
+        .unwrap();
+        let library = vec![lib.clone(), dir.path().join("missing")];
+        let key = |library_stamp: String| {
+            Oracle {
+                jar: Path::new("tla2tools.jar"),
+                jar_stamp: "1:1".to_owned(),
+                library: &library,
+                library_stamp,
+                cache: dir.path(),
+                no_cache: false,
+                timeout: Duration::from_secs(1),
+            }
+            .key(&spec.join("A.tla"))
+            .unwrap()
+        };
+
+        let first = library_stamp(&library).unwrap();
+        assert_eq!(library_stamp(&library).unwrap(), first);
+        let first_key = key(first.clone());
+
+        // same size, so only the mtime tells the edit apart
+        fs::write(lib.join("Lib.tla"), "---- MODULE Lib ----\nX == 2\n====\n").unwrap();
+        File::options()
+            .write(true)
+            .open(lib.join("Lib.tla"))
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000))
+            .unwrap();
+        let edited = library_stamp(&library).unwrap();
+        assert_ne!(edited, first);
+        assert_ne!(key(edited.clone()), first_key);
+
+        fs::write(lib.join("nested/Deep.tla"), "---- MODULE Deep ----\n====\n").unwrap();
+        let added = library_stamp(&library).unwrap();
+        assert_ne!(added, edited);
+
+        // files SANY never reads leave the key alone
+        fs::write(lib.join("README.md"), "notes").unwrap();
+        assert_eq!(library_stamp(&library).unwrap(), added);
+    }
+
+    #[test]
+    fn empty_selection_fails() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("tools")).unwrap();
+        fs::write(dir.path().join("tools/tla2tools.jar"), "").unwrap();
+        fs::write(dir.path().join("A.tla"), "").unwrap();
+        let opts = ParityOpts {
+            files: vec![dir.path().join("A.tla")],
+            only: vec!["NoSuchModule".to_owned()],
+            jobs: 1,
+            no_cache: true,
+            timeout: Duration::from_secs(1),
+            tsv: dir.path().join("out.tsv"),
+        };
+        let err = sany_parity(dir.path(), &opts).unwrap_err();
+        assert!(format!("{err}").starts_with("no modules selected"), "{err}");
+        assert!(!opts.tsv.exists());
+    }
 }
