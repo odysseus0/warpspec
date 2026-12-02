@@ -9,10 +9,10 @@
 //! - `location` elements are dropped
 //! - a reference element (a tag ending in `Ref` holding one `UID`) renders as
 //!   `TargetTag:name`, where `TargetTag` is the tag of the entry the UID names and `name` is
-//!   that entry's `uniquename` text, or `_` when it has none; when the entry is itself
-//!   selected, `@line:column` follows with the begin line and column of its `location`, so
-//!   references to two same-named symbols of the root module (formal parameters, bound
-//!   variables, LET definitions) stay distinct
+//!   that entry's `uniquename` text, or `_` when it has none, then the begin of the entry's
+//!   `location`: `@line:column` when the entry is selected, `@file:line:column` when it is in
+//!   another file, and nothing for a built-in, so references to two same-named symbols
+//!   (formal parameters, bound variables, LET definitions) stay distinct
 //! - an element with child elements renders as `(tag child child ...)`, children separated by
 //!   one space, except that the children of a `ModuleNode` and of a `substs` element are
 //!   sorted, since SANY lists a module's symbols and an instance's substitutions in hash order
@@ -132,13 +132,16 @@ impl Walk<'_> {
         let node = &self.graph[id];
         let tag = entry_tag(node).expect("a reference to an entry node");
         let name = node.name().map_or("_", |name| name.as_ref());
-        let Some(loc) = node.loc.as_ref().filter(|loc| &*loc.module == self.root) else {
+        let Some(loc) = &node.loc else {
             return format!("{tag}:{name}");
         };
+        let (line, col) = (loc.range.begin_line, loc.range.begin_col);
+        if &*loc.module != self.root {
+            return format!("{tag}:{name}@{}:{line}:{col}", loc.module);
+        }
         if self.seen.insert(id) {
             self.queue.push_back(id);
         }
-        let (line, col) = (loc.range.begin_line, loc.range.begin_col);
         format!("{tag}:{name}@{line}:{col}")
     }
 

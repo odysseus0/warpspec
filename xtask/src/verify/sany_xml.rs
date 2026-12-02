@@ -34,9 +34,12 @@ pub fn render(xml: &str) -> Result<Vec<String>> {
             let name = child(element, "uniquename")
                 .and_then(|n| n.text())
                 .unwrap_or("_");
-            let target = match begin(element) {
-                Some((line, col)) if filename(element) == Some(root) => {
+            let target = match (filename(element), begin(element)) {
+                (Some(file), Some((line, col))) if file == root => {
                     format!("{tag}:{name}@{line}:{col}")
+                }
+                (Some(file), Some((line, col))) if file != BUILTINS => {
+                    format!("{tag}:{name}@{file}:{line}:{col}")
                 }
                 _ => format!("{tag}:{name}"),
             };
@@ -53,6 +56,9 @@ pub fn render(xml: &str) -> Result<Vec<String>> {
     lines.sort();
     Ok(lines)
 }
+
+/// The pseudo-module SANY's built-in operators are located in
+const BUILTINS: &str = "--TLA+ BUILTINS--";
 
 fn child<'a, 'input>(node: Node<'a, 'input>, tag: &str) -> Option<Node<'a, 'input>> {
     node.children().find(|n| n.has_tag_name(tag))

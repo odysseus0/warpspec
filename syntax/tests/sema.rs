@@ -400,7 +400,7 @@ fn selectors_resolve_to_sany_subexpressions() {
         "(NumeralNode level=\"0\" IntValue=\"2\") (NumeralNode level=\"0\" IntValue=\"3\")"
     ));
     assert!(has(
-        "(UserDefinedOpKind level=\"0\" uniquename=\"LAMBDA\" arity=\"2\" (originalOperator UserDefinedOpKind:LAMBDA@7:6) (originallyDefinedInModule ModuleNode:Selectors@1:1) (body (LabelNode level=\"0\" uniquename=\"inner\" arity=\"1\" (body (OpApplNode level=\"0\" (operator UserDefinedOpKind:<) (operands (OpApplNode level=\"0\" (operator FormalParamNode:y@4:15) (operands)) (OpApplNode level=\"0\" (operator FormalParamNode:x@3:3) (operands))))) (params FormalParamNode:y@4:15))) (params (leibnizparam FormalParamNode:x@3:3 (leibniz)) (leibnizparam FormalParamNode:y@4:15 (leibniz))))"
+        "(UserDefinedOpKind level=\"0\" uniquename=\"LAMBDA\" arity=\"2\" (originalOperator UserDefinedOpKind:LAMBDA@7:6) (originallyDefinedInModule ModuleNode:Selectors@1:1) (body (LabelNode level=\"0\" uniquename=\"inner\" arity=\"1\" (body (OpApplNode level=\"0\" (operator UserDefinedOpKind:<@Naturals:20:1) (operands (OpApplNode level=\"0\" (operator FormalParamNode:y@4:15) (operands)) (OpApplNode level=\"0\" (operator FormalParamNode:x@3:3) (operands))))) (params FormalParamNode:y@4:15))) (params (leibnizparam FormalParamNode:x@3:3 (leibniz)) (leibnizparam FormalParamNode:y@4:15 (leibniz))))"
     ));
     // `F(3)!2!(4)!<<`: the first operand of `y < x`
     assert!(applies(
@@ -441,6 +441,22 @@ fn dump_keeps_binding_identity_and_string_spaces() {
     ];
     for line in &expected {
         assert!(dump.contains(line), "missing {line}\nin {dump:#?}");
+    }
+}
+
+#[test]
+fn dump_keeps_binding_identity_across_files() {
+    // a reference into another file carries that file's module name and position, so the
+    // instantiated `I!A` and `I!B` bind different parameters named `x`, as in SANY's export
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sema/load/OtherParams");
+    let checked = check_file(&dir.join("M.tla"), &Library::new(Vec::new()));
+    let dump = checked.dump().expect("accepted");
+    for (name, line) in [("A", 2), ("B", 3)] {
+        let x = format!("FormalParamNode:x@Other:{line}:3");
+        let def = format!(
+            "(UserDefinedOpKind level=\"0\" uniquename=\"I!{name}\" arity=\"1\" (originalOperator UserDefinedOpKind:{name}@Other:{line}:1) (originallyDefinedInModule ModuleNode:M@1:1) (body (OpApplNode level=\"0\" (operator {x}) (operands))) (params (leibnizparam {x} (leibniz))))"
+        );
+        assert!(dump.contains(&def), "missing {def}\nin {dump:#?}");
     }
 }
 
