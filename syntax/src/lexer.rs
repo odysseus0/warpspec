@@ -545,6 +545,19 @@ fn symbol_tokens() -> &'static [(&'static str, Tk)] {
     })
 }
 
+/// [`symbol_tokens`] grouped by first byte, so that each token tries only the spellings
+/// that can match it
+fn symbol_tokens_by_first_byte() -> &'static [Vec<(&'static str, Tk)>] {
+    static BUCKETS: std::sync::OnceLock<Vec<Vec<(&'static str, Tk)>>> = std::sync::OnceLock::new();
+    BUCKETS.get_or_init(|| {
+        let mut buckets = vec![Vec::new(); 256];
+        for &(spelling, kind) in symbol_tokens() {
+            buckets[usize::from(spelling.as_bytes()[0])].push((spelling, kind));
+        }
+        buckets
+    })
+}
+
 #[derive(Clone)]
 struct Cursor<'a> {
     src: &'a str,
@@ -815,7 +828,7 @@ fn lex_into(src: &str, tokens: &mut Vec<Token>) -> Result<(), LexError> {
         cur.bump();
     }
 
-    let table = symbol_tokens();
+    let table = symbol_tokens_by_first_byte();
     let mut depth = 1u32;
     loop {
         skip_trivia(&mut cur)?;
@@ -918,7 +931,7 @@ fn lex_into(src: &str, tokens: &mut Vec<Token>) -> Result<(), LexError> {
         {
             offer(len, Tk::Step(kind));
         }
-        for &(spelling, kind) in table {
+        for &(spelling, kind) in &table[usize::from(rest.as_bytes()[0])] {
             if rest.starts_with(spelling) {
                 offer(spelling.len(), kind);
             }
