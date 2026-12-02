@@ -709,6 +709,18 @@
           "stateDepth": 4
         }
       ]
+    },
+    {
+      "path": "specs/regress/ViewHistory.tla",
+      "models": [
+        {
+          "path": "specs/regress/ViewHistory.cfg",
+          "result": "success",
+          "distinctStates": 4,
+          "totalStates": 7,
+          "stateDepth": 4
+        }
+      ]
     }
   ]
 }

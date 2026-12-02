@@ -7,6 +7,7 @@
 - Add `warpspec check --frontier N` to size the GPU frontier buffers (states per buffer, `2^24` by default; it also sizes the candidate buffer under `--compact`). A full frontier or candidate buffer now stops as a capacity error with a hint to raise it
 - Add the remote GPU service in `remote/` (a Cloudflare Worker gateway, a Modal backend and a Rust client) and `warpspec check --remote [--remote-url URL] [--gpu-tier l40s|h100]`, behind the CLI's non-default `remote` feature. The service is not hosted yet, so the default CLI is unchanged
 - `warpspec check --json` writes `stats` with `distinct`, `generated` and `depth` first; a remote check's `stats` hold only those three
+- Support the cfg's `VIEW` for safety checking on the CPU and GPU: states are fingerprinted by their view, and the first state found with each view stands for it, as in TLC. VIEW with SYMMETRY and liveness under VIEW are refused
 
 ## [0.1.0] - 2026-12-01
 

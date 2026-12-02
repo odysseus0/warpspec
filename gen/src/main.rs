@@ -511,8 +511,19 @@ pub struct Model {
     pub check_deadlock: bool,
     /// source for `canon`, when the cfg names a SYMMETRY set
     pub canon: Option<String>,
+    /// the cfg's VIEW, staged over a built successor `t`
+    pub view: Option<ViewCode>,
     /// the liveness pass's atoms, fairness and tableaux (empty for a safety-only model)
     pub live: liveness::LiveCode,
+}
+
+/// The cfg's VIEW: statements over a built successor `t`, the checks they raised, the writes
+/// of the view's leaves, and per word the bits those leaves take, which alone are fingerprinted
+pub struct ViewCode {
+    pub stmts: Vec<String>,
+    pub ok: String,
+    pub writes: Vec<(usize, u32, u32, String)>,
+    pub masks: Vec<u64>,
 }
 
 /// The cfg's INVARIANTs, then its `[]P` PROPERTIES, staged over `s`: the shared statements,
@@ -797,11 +808,8 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
     for (m, x, y) in &cfg.scoped_substitutions {
         scope_subst(&mut modules, m, x, y)?;
     }
-    if cfg.view.is_some() {
-        // TLC keeps the first state it reaches with each view, so which state stands for a
-        // view, and what its successors and invariants give, depends on an exploration order
-        // a parallel search does not reproduce
-        bail!("VIEW is not supported");
+    if let (Some(_), Some(_)) = (&cfg.view, &cfg.symmetry) {
+        bail!("VIEW together with SYMMETRY is not supported");
     }
 
     let mut defs = HashMap::new();
@@ -1051,11 +1059,39 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
         }
         t.close(args.int_bits, n, &mut notes).map_err(e)?;
     }
-    let type_lines: Vec<String> = types
+    let mut type_lines: Vec<String> = types
         .iter()
         .map(|(n, t)| format!("{n}: {}", describe(t)))
         .collect();
-    g.layout = Some(Layout::build(&types).map_err(e)?);
+    let view_body = match &cfg.view {
+        None => None,
+        Some(n) => {
+            let d = g
+                .defs
+                .get(n.as_str())
+                .ok_or(eyre!("no VIEW definition {n}"))?;
+            if !d.params.is_empty() {
+                bail!("VIEW {n} takes parameters");
+            }
+            let mut t = view_type(&g, &d.body, init_ast, &types, extra)
+                .map_err(|m| eyre!("VIEW {n}: {m}"))?;
+            t.close(args.int_bits, VIEW_PATH, &mut notes).map_err(e)?;
+            type_lines.push(format!("VIEW {n}: {}", describe(&t)));
+            types.push((VIEW_PATH.to_string(), t));
+            notes.push(format!(
+                "VIEW {n}: states are fingerprinted by their view, and the first state found with each view stands for it, as in TLC; when states with one view differ in successors or invariants, the counts can depend on exploration order, as with several TLC workers"
+            ));
+            Some(&d.body)
+        }
+    };
+    let mut layout = Layout::build(&types).map_err(e)?;
+    let view_lay = if view_body.is_some() {
+        types.pop();
+        layout.vars.pop().map(|(_, l)| l)
+    } else {
+        None
+    };
+    g.layout = Some(layout);
 
     let canon = match &cfg.symmetry {
         None => None,
@@ -1147,6 +1183,18 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
                 unreachable!()
             };
             g.pack_const(l, v, &mut words).map_err(e)?;
+        }
+        if let (Some(body), Some(l)) = (view_body, &view_lay) {
+            let mut cx = Cx {
+                init: true,
+                assigns: b.assigns.clone(),
+                ..Default::default()
+            };
+            let v = match g.ev(&mut cx, &None, body).map_err(e)? {
+                V::C(v) if cx.checks.is_empty() => v,
+                v => bail!("the VIEW of an initial state is not constant: {v:?}"),
+            };
+            g.pack_const(l, &v, &mut words).map_err(e)?;
         }
         init.push(words);
     }
@@ -1337,6 +1385,36 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
         Some((cx.stmts, join(&parts), join(&ovf)))
     };
 
+    let view = match (view_body, &view_lay) {
+        (Some(body), Some(l)) => {
+            let mut cx = Cx::on("t");
+            let v = g.ev(&mut cx, &None, body).map_err(|m| eyre!("VIEW: {m}"))?;
+            let mut writes = Vec::new();
+            g.write_lay(&mut cx, l, &v, &mut writes)
+                .map_err(|m| eyre!("VIEW: {m}"))?;
+            // an error or a value outside the view's encoding stops the run, where TLC would
+            // fail evaluating the view
+            let ok: Vec<String> = cx.checks.iter().map(|(c, _)| format!("({c})")).collect();
+            let mut positions = Vec::new();
+            l.positions(&mut positions);
+            let mut masks = vec![0u64; g.layout.as_ref().unwrap().words];
+            for p in positions {
+                masks[p.w] |= stage::mask(p.width) << p.off;
+            }
+            Some(ViewCode {
+                stmts: cx.stmts,
+                ok: if ok.is_empty() {
+                    "true".into()
+                } else {
+                    ok.join(" && ")
+                },
+                writes,
+                masks,
+            })
+        }
+        _ => None,
+    };
+
     let mut cx = Cx::on("s");
     let mut each = Vec::new();
     let invs = cfg
@@ -1389,6 +1467,12 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
     let (live, live_notes) = live
         .lower(&g, canon.is_some())
         .map_err(|m| eyre!("{m} (--skip-liveness checks safety only)"))?;
+    // the liveness graph would be the views' graph, whose cycles need not be behaviors'
+    if view.is_some() && live.on() {
+        bail!(
+            "liveness PROPERTIES under VIEW are not supported (--skip-liveness checks safety only)"
+        );
+    }
     notes.extend(live_notes);
 
     let model = Model {
@@ -1400,6 +1484,7 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
         invariants,
         check_deadlock: cfg.check_deadlock,
         canon,
+        view,
         live,
     };
     let report = Report {
@@ -1672,6 +1757,75 @@ fn bounded_seq_subset<'a>(
 
 /// The constant set an invariant conjunct confines `v` to: `v \in S` gives S, `v \subseteq S`
 /// gives SUBSET S, `v = e` gives {e}, and a disjunction of those gives their union
+/// The layout name of the VIEW's leaves, which no TLA+ variable can take
+const VIEW_PATH: &str = "(VIEW)";
+
+/// The type of the cfg's VIEW: a variable's own type where the view or a component of a tuple
+/// view is that variable, else inferred from the view's values on the initial states and
+/// widened from the values later views store, as for a variable TypeOK does not describe
+fn view_type<'a>(
+    g: &Gen<'a>,
+    body: &'a Ast,
+    init: &'a Ast,
+    types: &[(String, Ty)],
+    extra: &BTreeMap<String, BTreeSet<CV>>,
+) -> std::result::Result<Ty, String> {
+    let own = |a: &Ast| match a {
+        Ast::Ident(n) => types.iter().find(|(v, _)| v == n).map(|(_, t)| t.clone()),
+        _ => None,
+    };
+    if let Some(t) = own(body) {
+        return Ok(t);
+    }
+    let parts: Vec<&'a Ast> = match body {
+        Ast::Tuple(xs) if !xs.is_empty() => xs.iter().collect(),
+        _ => vec![body],
+    };
+    let mut vals: Option<Vec<Vec<CV>>> = None;
+    let mut out = Vec::new();
+    for (i, a) in parts.iter().enumerate() {
+        if let Some(t) = own(a) {
+            out.push(t);
+            continue;
+        }
+        if vals.is_none() {
+            let brs = g
+                .enumerate(init, &None, Cx { init: true, ..Default::default() })
+                .map_err(|m| format!("its type comes from the initial states, which do not enumerate before a layout: {m}"))?;
+            let mut all = vec![Vec::new(); parts.len()];
+            for b in &brs {
+                for (j, p) in parts.iter().enumerate() {
+                    let mut cx = Cx {
+                        init: true,
+                        assigns: b.assigns.clone(),
+                        ..Default::default()
+                    };
+                    match g.ev(&mut cx, &None, p)? {
+                        V::C(c) => all[j].push(c),
+                        v => return Err(format!("not constant on an initial state: {v:?}")),
+                    }
+                }
+            }
+            vals = Some(all);
+        }
+        let path = if matches!(body, Ast::Tuple(_)) {
+            format!("{VIEW_PATH}[{}]", i + 1)
+        } else {
+            VIEW_PATH.to_string()
+        };
+        out.push(Ty::infer(&path, &vals.as_ref().unwrap()[i], extra)?);
+    }
+    Ok(match body {
+        Ast::Tuple(_) => Ty::Fun(
+            out.into_iter()
+                .enumerate()
+                .map(|(i, t)| (CV::Int(i as i64 + 1), t))
+                .collect(),
+        ),
+        _ => out.pop().unwrap(),
+    })
+}
+
 fn type_set<'a>(g: &Gen<'a>, env: &Env<'a>, v: &str, a: &'a Ast) -> Option<CV> {
     let is_v = |l: &Ast| matches!(l, Ast::Ident(x) if x == v);
     let mut cx = Cx::default();
@@ -1995,6 +2149,28 @@ mod tests {
                 .err()
                 .unwrap_or_else(|| panic!("{case} must be refused"));
             assert!(format!("{err:?}").contains(want), "{case}: {err:?}");
+        }
+    }
+
+    /// VIEW keeps one state per view, so a cycle of the views' graph need not be a behavior's
+    /// and a view need not be closed under the symmetry: both are refused
+    #[test]
+    fn view_refuses_liveness_and_symmetry() {
+        let main = "EXTENDS Naturals, TLC\nCONSTANT P\nVARIABLES x, n\nInit == x = 0 /\\ n = 0\nNext == x' = 1 - x /\\ n' = (n + 1) % 3\nView == x\nSpec == Init /\\ [][Next]_<<x, n>> /\\ WF_<<x, n>>(Next)\nLive == []<>(x = 1)\nSym == Permutations(P)";
+        let cases = [
+            (
+                "SPECIFICATION Spec\nCONSTANT P = {p1, p2}\nVIEW View\nPROPERTY Live\n",
+                "liveness PROPERTIES under VIEW",
+            ),
+            (
+                "INIT Init\nNEXT Next\nCONSTANT P = {p1, p2}\nVIEW View\nSYMMETRY Sym\n",
+                "VIEW together with SYMMETRY",
+            ),
+        ];
+        for (i, (cfg, want)) in cases.into_iter().enumerate() {
+            let err = compile_main(&format!("view{i}"), &[("Main", main)], cfg)
+                .expect_err("must be refused");
+            assert!(format!("{err:?}").contains(want), "{err:?}");
         }
     }
 

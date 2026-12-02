@@ -226,6 +226,14 @@ fn slot_body(m: &Model, k: usize, ind: &str) -> String {
         )
         .unwrap();
     }
+    // the view is computed only for a successor the search keeps, as TLC fingerprints only those
+    if m.view.is_some() {
+        writeln!(
+            o,
+            "{ind}    if !set_view(t) {{ break 'b ({kc} << 2) | OVERFLOW; }}"
+        )
+        .unwrap();
+    }
     writeln!(o, "{ind}    ({kc} << 2) | BUILT").unwrap();
     write!(o, "{ind}}}").unwrap();
     o
@@ -507,6 +515,23 @@ const OVERFLOW: u32 = 3;
         }
     }
 
+    if let Some(v) = &m.view {
+        writeln!(o, "/// Writes the VIEW of successor `t` into its view leaves; false when evaluating it failed\n#[inline(always)]\nfn set_view(t: &mut State) -> bool {{").unwrap();
+        let mut roots: Vec<&str> = vec![v.ok.as_str()];
+        roots.extend(v.writes.iter().map(|w| w.3.as_str()));
+        for st in needed(&v.stmts, &roots) {
+            writeln!(o, "    {st}").unwrap();
+        }
+        if v.ok != "true" {
+            writeln!(o, "    if !({}) {{\n        return false;\n    }}", v.ok).unwrap();
+        }
+        for (w, off, width, raw) in &v.writes {
+            let mask = crate::stage::mask(*width) << off;
+            writeln!(o, "    t[{w}] = (t[{w}] & !{mask:#x}) | ({raw} << {off});").unwrap();
+        }
+        o.push_str("    true\n}\n\n");
+    }
+
     let inv = &m.invariants;
     let names: Vec<String> = inv.each.iter().map(|i| text::str_lit(&i.name)).collect();
     writeln!(
@@ -589,7 +614,25 @@ fn fmix(mut x: u64) -> u64 {
     // with one word whose top bit is free, seeding with a top-bit-set constant makes
     // the preimage of 0 (which is the seed itself, as fmix(0) = 0) an unreachable
     // word, so the fingerprint is a bijection on states that never yields 0
-    if w == 1 && m.layout.used_bits(0) < 64 {
+    if let Some(v) = &m.view {
+        o.push_str(
+            r#"/// 64-bit fingerprint of the state's VIEW, the bits of its view leaves, never 0 (0 marks
+/// an empty slot); states with the same view share it
+#[inline(always)]
+pub fn fingerprint(s: &State) -> u64 {
+    let mut h = 0x243f_6a88_85a3_08d3u64;
+"#,
+        );
+        for (i, mask) in v.masks.iter().enumerate().filter(|(_, m)| **m != 0) {
+            writeln!(o, "    h = fmix(h ^ (s[{i}] & {mask:#x}));").unwrap();
+        }
+        o.push_str(
+            "    if h == 0 { 1 } else { h }
+}
+
+",
+        );
+    } else if w == 1 && m.layout.used_bits(0) < 64 {
         o.push_str(
             r#"/// 64-bit fingerprint of the one packed word: a bijection on states, never 0
 /// (0 marks an empty slot) because the only word mapping to 0 has bit 63 set
