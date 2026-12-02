@@ -101,7 +101,7 @@ impl<P: Spec> Engine<P> for Cpu<P> {
                 level.0[slot].store(0, Ordering::Relaxed);
             }
 
-            return Ok(Expanded::Overflow);
+            return Ok(Expanded::Overflow(Faults { err: c.expand.err & ERR_DEADLOCK, inv: 0 }));
         }
 
         let hot = &self.hot;

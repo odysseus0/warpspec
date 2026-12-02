@@ -16,7 +16,7 @@ use super::{Config, Counts, Engine, Expanded, Faults, Misses, decode, fingerprin
 use crate::cset;
 use crate::generated::gpu::{cfg, inv_code};
 use crate::generated::{Spec, summary};
-use crate::{ERR_FRONTIER_FULL, ERR_SET_FULL, ERR_TABLE_FULL, buf_len, check_err};
+use crate::{ERR_DEADLOCK, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL, buf_len, check_err};
 
 pub(crate) struct Gpu<P: Spec> {
     stream: Arc<CudaStream>,
@@ -93,7 +93,7 @@ impl<P: Spec> Engine<P> for Gpu<P> {
                 return self.expand(words, seed, out);
             }
 
-            return Ok(Expanded::Overflow);
+            return Ok(Expanded::Overflow(Faults { err: st[3] & (ERR_DEADLOCK | ERR_INVARIANT), inv: inv_code(st[4]) }));
         }
 
         // stats[2] counts the keys the expand added to the level table

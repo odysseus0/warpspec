@@ -139,8 +139,10 @@ impl Counts {
 pub(crate) enum Expanded {
     Done(Counts),
     /// The level table or the candidate buffer overflowed: the engine kept nothing of the
-    /// chunk, counted nothing and cleared the level table, so the chunk can run again in parts
-    Overflow,
+    /// chunk, counted nothing and cleared the level table, so the chunk can run again in parts.
+    /// It carries the spec's errors (deadlock, a failed invariant) the expansion had already
+    /// found, which a span of one state, unable to run again, reports before the overflow
+    Overflow(Faults),
 }
 
 /// Candidates the hot tier lacks, packed W words a state, with their fingerprints
@@ -660,6 +662,13 @@ impl Frontier {
         while !words.is_empty() {
             let room = self.chunk * self.w - self.open.len();
             let (a, b) = words.split_at(room.min(words.len()));
+            let need = self.open.len() + a.len();
+            if need > self.open.capacity() {
+                // grow by doubling, as push would, but never past one chunk
+                let cap = need.max(self.open.capacity() * 2).min(self.chunk * self.w);
+                self.open.reserve_exact(cap - self.open.len());
+            }
+
             self.open.extend_from_slice(a);
             words = b;
             if self.open.len() == self.chunk * self.w {
@@ -953,11 +962,12 @@ impl<P: Spec, E: Engine<P>> Search<'_, P, E> {
                         self.streak = 0;
                     }
                 }
-                Expanded::Overflow if b - a == 1 => {
+                Expanded::Overflow(f) if b - a == 1 => {
+                    check::<P>(f.err, f.inv)?;
                     eprintln!("one state's successors overflow the level table (--slots) or the candidate buffer (--candidates)");
                     bail!("checker error: table full");
                 }
-                Expanded::Overflow => {
+                Expanded::Overflow(_) => {
                     self.store.stats.reruns += 1;
                     self.span = (b - a) / 2;
                     self.streak = 0;
