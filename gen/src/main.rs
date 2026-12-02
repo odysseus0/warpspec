@@ -731,42 +731,6 @@ impl<'a> Gen<'a> {
     }
 }
 
-/// Whether `a`, or an operator it calls, reads a field named in `fields`, as `r.f` or
-/// `r["f"]`; `seen` holds the operators already searched
-fn reads_field(
-    defs: &HashMap<String, &Def>,
-    a: &Ast,
-    fields: &BTreeSet<String>,
-    seen: &mut HashSet<String>,
-) -> bool {
-    // a key written as a string or as an operator naming one
-    fn key<'k>(defs: &HashMap<String, &'k Def>, a: &'k Ast) -> Option<&'k str> {
-        match a {
-            Ast::Str(f) => Some(f),
-            Ast::Ident(n) => defs
-                .get(n.as_str())
-                .filter(|d| d.params.is_empty())
-                .and_then(|d| key(defs, &d.body)),
-            _ => None,
-        }
-    }
-    let here = match a {
-        Ast::Field(_, f) => fields.contains(f),
-        Ast::App(_, args) => match args.as_slice() {
-            [k] => key(defs, k).is_some_and(|f| fields.contains(f)),
-            _ => false,
-        },
-        Ast::Ident(n) | Ast::Apply(n, _) => match defs.get(n.as_str()) {
-            Some(d) if seen.insert(n.clone()) => reads_field(defs, &d.body, fields, seen),
-            _ => false,
-        },
-        _ => false,
-    };
-    here || tla_mc::compile::children(a)
-        .into_iter()
-        .any(|c| reads_field(defs, c, fields, seen))
-}
-
 fn describe(t: &Ty) -> String {
     match t {
         Ty::Int { lo, hi, lo_c, hi_c } => format!(
@@ -1058,26 +1022,19 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
         g.conjuncts(&d.body, &None, &mut con_conj).map_err(e)?;
     }
     let mut residual = Vec::new();
-    // TLC evaluates a constraint's conjuncts in order, so once one may read a field a variant
-    // record lacks, TLC's error, a later bound must not skip the successor before it does
-    let mut partial = BTreeSet::new();
-    types
-        .iter()
-        .for_each(|(_, t)| t.partial_fields(&mut partial));
+    // TLC evaluates a constraint's conjuncts in order, so where a variant record may lack a
+    // field, any conjunct that is not a bound may raise TLC's error on reading it, through
+    // whatever operator or key, and a later bound must not skip the successor before it does
+    let variants = types.iter().any(|(_, t)| t.has_variant());
     let mut ordered = false;
     for (a, env) in &con_conj {
-        let atom = g.bound_atom(env, a);
         if !ordered
-            && let Some((path, is_len, lo, hi)) = atom.clone()
+            && let Some((path, is_len, lo, hi)) = g.bound_atom(env, a)
             && Gen::apply_bound(&mut types, &path, is_len, lo, hi, true)
         {
             continue;
         }
-        let variant = atom.is_some_and(|((v, path), ..)| {
-            types.iter().any(|(n, t)| *n == v && t.reads_variant(&path))
-        });
-        ordered |= variant
-            || (!partial.is_empty() && reads_field(&g.defs, a, &partial, &mut HashSet::new()));
+        ordered = variants;
         residual.push((*a, env.clone()));
     }
     for (a, env) in &inv_conj {

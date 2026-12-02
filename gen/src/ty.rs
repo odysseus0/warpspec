@@ -347,32 +347,19 @@ impl Ty {
         })
     }
 
-    /// Whether the path reads a field of a variant record, which a value may lack: TLC stops
-    /// on reading it there, so a bound on it is no bound on the packed field
-    /// Adds the fields some value of this type may lack: those of a variant record that not
-    /// every one of its field sets has, at any depth
-    pub fn partial_fields(&self, out: &mut BTreeSet<String>) {
+    /// Whether some value of this type is a variant record, at any depth
+    pub fn has_variant(&self) -> bool {
         match self {
-            Ty::Var { shapes, fields } => {
-                for (n, t) in fields {
-                    let name = CV::Str(n.clone());
-                    if shapes
-                        .list
-                        .iter()
-                        .any(|s| s.elems().is_ok_and(|e| !e.contains(&name)))
-                    {
-                        out.insert(n.clone());
-                    }
-                    t.partial_fields(out);
-                }
-            }
-            Ty::Rec(fs) => fs.iter().for_each(|(_, t)| t.partial_fields(out)),
-            Ty::Fun(kv) => kv.iter().for_each(|(_, t)| t.partial_fields(out)),
-            Ty::Seq { elem, .. } => elem.partial_fields(out),
-            Ty::Int { .. } | Ty::Bool | Ty::Enum(_) | Ty::Set(_) => {}
+            Ty::Var { .. } => true,
+            Ty::Rec(fs) => fs.iter().any(|(_, t)| t.has_variant()),
+            Ty::Fun(kv) => kv.iter().any(|(_, t)| t.has_variant()),
+            Ty::Seq { elem, .. } => elem.has_variant(),
+            Ty::Int { .. } | Ty::Bool | Ty::Enum(_) | Ty::Set(_) => false,
         }
     }
 
+    /// Whether the path reads a field of a variant record, which a value may lack: TLC stops
+    /// on reading it there, so a bound on it is no bound on the packed field
     pub fn reads_variant(&self, path: &[Step]) -> bool {
         let Some((first, rest)) = path.split_first() else {
             return false;
