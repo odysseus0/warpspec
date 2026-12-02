@@ -474,6 +474,12 @@ fn iv(v: &V) -> R<String> {
     }
 }
 
+/// Whether a staging error is one TLC's evaluation raises too, so it holds wherever the
+/// failed expression is evaluated
+fn is_eval_error(m: &str) -> bool {
+    m.starts_with(crate::cv::EVAL_ERROR)
+}
+
 pub fn is_const(v: &V) -> bool {
     matches!(v, V::C(_))
 }
@@ -6295,7 +6301,20 @@ impl<'a> Gen<'a> {
                         cx.conds.push(format!("!{cs}"));
                         let y = self.ev(cx, env, b);
                         cx.conds.pop();
-                        self.select(cx, &cv, x?, y?)?
+                        // an arm TLC cannot evaluate is its error where it is taken, and the
+                        // other arm is the value
+                        match (x, y) {
+                            (Ok(x), Ok(y)) => self.select(cx, &cv, x, y)?,
+                            (Err(m), Ok(y)) if is_eval_error(&m) => {
+                                self.check(cx, format!("!{cs}"), Kind::Error);
+                                y
+                            }
+                            (Ok(x), Err(m)) if is_eval_error(&m) => {
+                                self.check(cx, cs, Kind::Error);
+                                x
+                            }
+                            (Err(m), _) | (_, Err(m)) => return Err(m),
+                        }
                     }
                 }
             }
@@ -6305,16 +6324,48 @@ impl<'a> Gen<'a> {
                 // by its being the one taken; no true arm and no OTHER is TLC's error
                 let mut none_before = C(CV::Bool(true));
                 let mut taken = Vec::new();
+                // a condition TLC cannot evaluate is its error wherever it is reached, so no
+                // arm after it, nor OTHER, is ever taken
+                let mut cut: Option<String> = None;
                 for (c, _) in arms {
-                    let cv = self.ev_after(cx, env, &none_before, true, c)?;
+                    let cv = match self.ev_after(cx, env, &none_before, true, c) {
+                        Ok(v) => v,
+                        Err(m) if is_eval_error(&m) => {
+                            if matches!(none_before, C(CV::Bool(true))) {
+                                return Err(m);
+                            }
+                            let ok = self.not(cx, none_before.clone())?;
+                            if !matches!(ok, C(CV::Bool(true))) {
+                                self.check(cx, bv(&ok)?, Kind::Error);
+                            }
+                            cut = Some(m);
+                            break;
+                        }
+                        Err(m) => return Err(m),
+                    };
                     let here = self.and(cx, none_before.clone(), cv.clone())?;
                     taken.push((cv.clone(), here));
                     let ncv = self.not(cx, cv)?;
                     none_before = self.and(cx, none_before, ncv)?;
                 }
-                let mut acc = match other {
-                    Some(o) => Some(self.ev_after(cx, env, &none_before, true, o)?),
-                    None => {
+                let mut acc = match (other, &cut) {
+                    (_, Some(_)) => None,
+                    (Some(o), None) => match self.ev_after(cx, env, &none_before, true, o) {
+                        Ok(v) => Some(v),
+                        // an OTHER TLC cannot evaluate is its error where it is taken
+                        Err(m)
+                            if is_eval_error(&m) && !matches!(none_before, C(CV::Bool(true))) =>
+                        {
+                            let ok = self.not(cx, none_before.clone())?;
+                            if !matches!(ok, C(CV::Bool(true))) {
+                                self.check(cx, bv(&ok)?, Kind::Error);
+                            }
+                            cut = Some(m);
+                            None
+                        }
+                        Err(m) => return Err(m),
+                    },
+                    (None, None) => {
                         let ok = self.not(cx, none_before.clone())?;
                         self.check(cx, bv(&ok)?, Kind::Error);
                         None
@@ -6324,11 +6375,27 @@ impl<'a> Gen<'a> {
                     if matches!(here, C(CV::Bool(false))) {
                         continue;
                     }
-                    let v = self.ev_after(cx, env, &here, true, x)?;
+                    let v = match self.ev_after(cx, env, &here, true, x) {
+                        Ok(v) => v,
+                        // an arm TLC cannot evaluate is its error where it is taken
+                        Err(m) if is_eval_error(&m) && !matches!(here, C(CV::Bool(true))) => {
+                            let ok = self.not(cx, here)?;
+                            self.check(cx, bv(&ok)?, Kind::Error);
+                            cut.get_or_insert(m);
+                            continue;
+                        }
+                        Err(m) => return Err(m),
+                    };
                     acc = Some(match acc {
                         None => v,
                         Some(rest) => self.select(cx, &c, v, rest)?,
                     });
+                }
+                if acc.is_none()
+                    && let Some(m) = cut
+                {
+                    // every way through raises an error, as checked above
+                    return Err(m);
                 }
                 match acc {
                     Some(v) => v,
