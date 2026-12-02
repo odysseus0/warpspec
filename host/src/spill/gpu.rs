@@ -12,7 +12,7 @@ use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, PushKerne
 use cudarc::nvrtc::Ptx;
 use serde_json::{Value, json};
 
-use super::{Config, Counts, Engine, Expanded, Misses, decode, fingerprints, search};
+use super::{Config, Counts, Engine, Expanded, Faults, Misses, decode, fingerprints, search};
 use crate::cset;
 use crate::generated::gpu::{cfg, inv_code};
 use crate::generated::{Spec, summary};
@@ -98,7 +98,7 @@ impl<P: Spec> Engine<P> for Gpu<P> {
 
         // stats[2] counts the keys the expand added to the level table
         self.fill += st[2];
-        let c = Counts { gen_all: st[0], gen_in: st[1], err: st[3], inv: inv_code(st[4]) };
+        let c = Counts { gen_all: st[0], gen_in: st[1], expand: Faults { err: st[3], inv: inv_code(st[4]) }, reached: Faults::default() };
         if n_cand > 0 {
             self.stream.memset_zeros(&mut self.miss_len)?;
             self.stream.memset_zeros(&mut self.fstats)?;

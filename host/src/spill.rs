@@ -21,9 +21,9 @@ use std::time::Instant;
 use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
+use crate::Totals;
 use crate::cset;
 use crate::generated::{Spec, check, first_failure};
-use crate::{ERR_INVARIANT, Totals};
 
 /// Load past which the hot tier is flushed before a batch goes in; the compact set is designed
 /// for 0.9, so inserts below this rarely find their buckets full
@@ -98,23 +98,40 @@ fn available_memory() -> Option<u64> {
     Some(kb * 1024)
 }
 
-/// What an engine counted while expanding one chunk
+/// Errors a search step found: error bits and the lowest failed-invariant code, or 0
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Faults {
+    pub err: u64,
+    pub inv: u32,
+}
+
+impl Faults {
+    fn add(&mut self, f: Faults) {
+        self.err |= f.err;
+        self.inv = first_failure(self.inv, f.inv);
+    }
+}
+
+/// What an engine counted while expanding one chunk. The errors stay split by where they
+/// were found, because the plain searches report a level's expansion errors before the ones
+/// found checking the states it reached: the CPU's checks invariants then, while the GPU's
+/// expand kernel checks them itself, so on the GPU they are expansion errors
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Counts {
     pub gen_all: u64,
     pub gen_in: u64,
-    /// Error bits
-    pub err: u64,
-    /// The lowest failed-invariant code, or 0
-    pub inv: u32,
+    /// Found expanding the chunk's states
+    pub expand: Faults,
+    /// Found checking the states the expansion reached that the hot tier lacks
+    pub reached: Faults,
 }
 
 impl Counts {
     fn add(&mut self, c: Counts) {
         self.gen_all += c.gen_all;
         self.gen_in += c.gen_in;
-        self.err |= c.err;
-        self.inv = first_failure(self.inv, c.inv);
+        self.expand.add(c.expand);
+        self.reached.add(c.reached);
     }
 }
 
@@ -332,7 +349,11 @@ impl Store {
 
         let file = self.file()?;
         let out = BufWriter::with_capacity(1 << 20, file.try_clone()?);
-        Ok(Writer::File { file, out, fence: Vec::new(), len: 0 })
+        // the fence index is in host memory while the run is written, beside its inputs'
+        let fence = bound.div_ceil(FENCE as u64);
+        self.used += fence * 8;
+        self.stats.peak_ram = self.stats.peak_ram.max(self.used);
+        Ok(Writer::File { file, out, fence: Vec::with_capacity(fence as usize), bound: fence, len: 0 })
     }
 
     fn finish(&mut self, w: Writer) -> Result<Run> {
@@ -343,14 +364,13 @@ impl Store {
                 v.shrink_to_fit();
                 Ok(Run { len: v.len() as u64, at: Place::Ram(v) })
             }
-            Writer::File { file, mut out, mut fence, len, .. } => {
+            Writer::File { file, mut out, mut fence, bound, len } => {
                 out.flush()?;
                 drop(out);
                 // a file run's fence index stays in host memory, 8 bytes per 512 keys, so the
-                // budget counts it even past its limit
+                // budget counts it even past its limit; give back what merging dropped
                 fence.shrink_to_fit();
-                self.used += fence.len() as u64 * 8;
-                self.stats.peak_ram = self.stats.peak_ram.max(self.used);
+                self.used -= (bound - fence.len() as u64) * 8;
                 self.stats.file_runs += 1;
                 self.stats.bytes_written += len * 8;
                 Ok(Run { len, at: Place::File { file, fence } })
@@ -410,35 +430,10 @@ impl Store {
 
         let part = queries.len().div_ceil(workers(queries.len(), self.threads));
         let runs = &self.runs;
-        // newest runs first: they are the smallest and stay in host memory longest, and a key
-        // one of them holds is not looked for in the older, larger ones, which may be files
-        let mark = |q: &[u64], f: &mut [bool]| -> Result<u64> {
-            let mut read = 0;
-            let mut left: Vec<usize> = (0..q.len()).collect();
-            for r in runs.iter().rev() {
-                if left.is_empty() {
-                    break;
-                }
-
-                let sub: Vec<u64> = left.iter().map(|&i| q[i]).collect();
-                let mut hit = vec![false; sub.len()];
-                read += r.mark(&sub, &mut hit)?;
-                left = left
-                    .into_iter()
-                    .zip(hit)
-                    .filter_map(|(i, h)| {
-                        if h {
-                            f[i] = true;
-                            None
-                        } else {
-                            Some(i)
-                        }
-                    })
-                    .collect();
-            }
-
-            Ok(read)
-        };
+        // runs in host memory first, then files newest first, the newer being smaller; each
+        // run skips the queries an earlier one holds, so a hit costs no further reads
+        let order: Vec<&Run> = runs.iter().filter(|r| matches!(r.at, Place::Ram(_))).chain(runs.iter().rev().filter(|r| matches!(r.at, Place::File { .. }))).collect();
+        let mark = |q: &[u64], f: &mut [bool]| order.iter().try_fold(0, |n, r| Ok::<u64, color_eyre::Report>(n + r.mark(q, f)?));
         let read: Vec<Result<u64>> = if part == queries.len() {
             vec![mark(queries, &mut found)]
         } else {
@@ -477,7 +472,14 @@ impl Store {
 /// A run being written: in memory with the bytes reserved for it, or to a file
 enum Writer {
     Ram(Vec<u64>, u64),
-    File { file: File, out: BufWriter<File>, fence: Vec<u64>, len: u64 },
+    /// `bound` is the fence keys the budget holds for it
+    File {
+        file: File,
+        out: BufWriter<File>,
+        fence: Vec<u64>,
+        bound: u64,
+        len: u64,
+    },
 }
 
 impl Writer {
@@ -551,13 +553,13 @@ impl<'a> Reader<'a> {
 }
 
 impl Run {
-    /// Sets `found[i]` where this run holds `q[i]`; `q` is sorted and distinct. Returns the
-    /// bytes read from its file
+    /// Sets `found[i]` where this run holds `q[i]`, skipping the queries already found; `q` is
+    /// sorted and distinct. Returns the bytes read from its file
     fn mark(&self, q: &[u64], found: &mut [bool]) -> Result<u64> {
         match &self.at {
             Place::Ram(keys) => {
                 let mut at = 0;
-                for (&x, f) in q.iter().zip(found.iter_mut()) {
+                for (&x, f) in q.iter().zip(found.iter_mut()).filter(|(_, f)| !**f) {
                     at = gallop(keys, at, x);
                     if keys.get(at) == Some(&x) {
                         *f = true;
@@ -571,6 +573,11 @@ impl Run {
                 let mut buf = Vec::new();
                 let mut i = 0;
                 while i < q.len() {
+                    if found[i] {
+                        i += 1;
+                        continue;
+                    }
+
                     // the block that would hold q[i]: the last whose first key is at most q[i]
                     let Some(b) = fence.partition_point(|&f| f <= q[i]).checked_sub(1) else {
                         i += 1;
@@ -581,7 +588,7 @@ impl Run {
                     // up to READ_BLOCKS; queries i..j fall in the read
                     let (mut end, mut j) = (b + 1, i + 1);
                     while j < q.len() {
-                        if end == fence.len() || q[j] < fence[end] {
+                        if found[j] || end == fence.len() || q[j] < fence[end] {
                             j += 1;
                         } else if end - b < READ_BLOCKS && (end + 1 == fence.len() || q[j] < fence[end + 1]) {
                             end += 1;
@@ -597,6 +604,10 @@ impl Run {
                     read += (hi - lo) * 8;
                     let mut at = 0;
                     for k in i..j {
+                        if found[k] {
+                            continue;
+                        }
+
                         at = gallop(&buf, at, q[k]);
                         if buf.get(at) == Some(&q[k]) {
                             found[k] = true;
@@ -647,11 +658,6 @@ impl Frontier {
     fn push(&mut self, st: &mut Store, mut words: &[u64]) -> Result<()> {
         self.states += (words.len() / self.w) as u64;
         while !words.is_empty() {
-            if self.open.capacity() == 0 {
-                // a full chunk then has no spare capacity for `put_chunk` to shed
-                self.open.reserve_exact(self.chunk * self.w);
-            }
-
             let room = self.chunk * self.w - self.open.len();
             let (a, b) = words.split_at(room.min(words.len()));
             self.open.extend_from_slice(a);
@@ -911,10 +917,8 @@ impl<P: Spec, E: Engine<P>> Search<'_, P, E> {
         self.drain(&mut misses, &mut next)?;
         next.seal(&mut self.store)?;
         self.eng.end_level()?;
-        // the plain search stops on the level's expansion (deadlock, a full table) before it
-        // checks the invariants of the states that expansion found
-        check::<P>(acc.err & !ERR_INVARIANT, 0)?;
-        check::<P>(acc.err, acc.inv)?;
+        check::<P>(acc.expand.err, acc.expand.inv)?;
+        check::<P>(acc.reached.err, acc.reached.inv)?;
         if let Some(l) = &mut self.levels {
             let ms = t.elapsed().as_secs_f64() * 1e3;
             eprintln!("level {depth} states {width} new {} ms {ms:.3}", next.states);

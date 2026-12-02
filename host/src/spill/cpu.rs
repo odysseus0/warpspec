@@ -8,7 +8,7 @@ use std::time::Instant;
 use color_eyre::eyre::Result;
 use serde_json::{Value, json};
 
-use super::{Config, Counts, Engine, Expanded, Misses, decode, search};
+use super::{Config, Counts, Engine, Expanded, Faults, Misses, decode, search};
 use crate::cset;
 use crate::generated::{CSet, FpTable, GenSink, LevelSink, Spec, first_failure, par_over, summary};
 use crate::{ERR_DEADLOCK, ERR_INVARIANT, ERR_TABLE_FULL, MAX_PROBE};
@@ -90,7 +90,7 @@ impl<P: Spec> Engine<P> for Cpu<P> {
             full |= s.err & ERR_TABLE_FULL != 0;
             c.gen_all += s.gen_all;
             c.gen_in += s.gen_in;
-            c.err |= s.err;
+            c.expand.err |= s.err;
             cands.extend(s.cand.0);
         }
 
@@ -119,8 +119,7 @@ impl<P: Spec> Engine<P> for Cpu<P> {
             }
         });
         for f in fresh {
-            c.err |= f.err;
-            c.inv = first_failure(c.inv, f.inv);
+            c.reached.add(Faults { err: f.err, inv: f.inv });
             out.words.extend(f.words);
             out.fps.extend(f.fps);
         }
