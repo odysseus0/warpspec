@@ -709,6 +709,18 @@
           "stateDepth": 4
         }
       ]
+    },
+    {
+      "path": "specs/regress/InstanceInfix.tla",
+      "models": [
+        {
+          "path": "specs/regress/InstanceInfix.cfg",
+          "result": "success",
+          "distinctStates": 5,
+          "totalStates": 11,
+          "stateDepth": 3
+        }
+      ]
     }
   ]
 }

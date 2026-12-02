@@ -220,10 +220,15 @@ fn applies(a: &Ast, n: &str) -> bool {
 /// Refuses an instance whose expansion by tla-mc would not mean what TLA+ does: a definition
 /// name two of `M`'s modules share (a LOCAL one, which tla-mc does not keep apart), one that
 /// clashes with tla-mc's `__sub_` helpers, a WITH substitution for an operator constant other
-/// than by the operator of the same name, which tla-mc substitutes only where it is not applied, and, for a named instance, an infix or prefix
-/// operator, which is looked up by its symbol rather than through the instance
-pub fn check_group(inst: &Instance, group: &[Module]) -> Result<(), String> {
+/// than by the operator of the same name, which tla-mc substitutes only where it is not
+/// applied, and, for a named instance, an infix or prefix operator that reads a constant or
+/// variable of `M`, directly or through the definitions it calls. tla-mc looks such an
+/// operator up by its symbol rather than through the instance, so one that reads none means
+/// the same anywhere: those operators and the definitions they call are returned, to be
+/// defined under their own names where the instance is
+pub fn check_group(inst: &Instance, group: &[Module]) -> Result<Vec<Rc<Def>>, String> {
     let m = &inst.module;
+    let mut symbolic = Vec::new();
     let mut seen: HashMap<&str, String> = HashMap::new();
     for d in group.iter().flat_map(|g| &g.defs) {
         let sig = format!("{:?}|{:?}|{:?}", d.params, d.op_arity, d.body);
@@ -235,14 +240,11 @@ pub fn check_group(inst: &Instance, group: &[Module]) -> Result<(), String> {
         if d.name.starts_with("__sub_") {
             return Err(format!("INSTANCE {m}: {} is a reserved name", d.name));
         }
-        let symbolic = !d
+        let is_symbol = !d
             .name
             .starts_with(|c: char| c.is_alphanumeric() || c == '_');
-        if !inst.name.is_empty() && symbolic {
-            return Err(format!(
-                "INSTANCE {m}: the operator {} cannot be scoped to the instance",
-                d.name
-            ));
+        if !inst.name.is_empty() && is_symbol {
+            symbolic.push(d.name.as_str());
         }
         // `x <- x` leaves an applied x naming the instantiating module's operator, which is
         // what TLA+ means by it
@@ -257,7 +259,61 @@ pub fn check_group(inst: &Instance, group: &[Module]) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
+    if symbolic.is_empty() {
+        return Ok(Vec::new());
+    }
+    // the symbolic operators and every definition of M they reach, none of which may name a
+    // constant or variable of M
+    let defs: HashMap<&str, &Rc<Def>> = group
+        .iter()
+        .flat_map(|g| &g.defs)
+        .map(|d| (d.name.as_str(), d))
+        .collect();
+    let declared: HashSet<&str> = group
+        .iter()
+        .flat_map(|g| g.constants.iter().chain(&g.variables))
+        .map(String::as_str)
+        .collect();
+    let mut out: Vec<Rc<Def>> = Vec::new();
+    let mut todo: Vec<&str> = symbolic.clone();
+    let mut done: HashSet<&str> = HashSet::new();
+    while let Some(n) = todo.pop() {
+        if !done.insert(n) {
+            continue;
+        }
+        let d = defs[n];
+        let mut names = HashSet::new();
+        all_names(&d.body, &mut names);
+        if let Some(x) = names.iter().find(|x| declared.contains(x.as_str())) {
+            return Err(format!(
+                "INSTANCE {m}: the operator {} reads {x} of the instance, so it cannot be looked up by its symbol",
+                symbolic[0]
+            ));
+        }
+        for x in names {
+            if let Some((k, _)) = defs.get_key_value(x.as_str()) {
+                todo.push(k);
+            }
+        }
+        out.push(d.clone());
+    }
+    Ok(out)
+}
+
+/// Every name `a` mentions, as an identifier, a call or an operator
+fn all_names(a: &Ast, out: &mut HashSet<String>) {
+    match a {
+        Ast::Ident(n) | Ast::Apply(n, _) => {
+            out.insert(n.clone());
+        }
+        Ast::Bin(op, ..) | Ast::Prefix(op, _) => {
+            out.insert(op.to_string());
+        }
+        _ => {}
+    }
+    for c in tla_mc::compile::children(a) {
+        all_names(c, out);
+    }
 }
 
 /// The definitions `P(x)!Op` of the parameterized instance `inst` of the modules `group`, each
@@ -286,7 +342,7 @@ pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expand
             ));
         }
     }
-    check_group(inst, group)?;
+    let exposed = check_group(inst, group)?;
     // M cannot bind a constant's name, but tla-mc does not check that
     for d in group.iter().flat_map(|g| &g.defs) {
         let mut bound: HashSet<String> = d.params.iter().cloned().collect();
@@ -337,6 +393,7 @@ pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expand
         })
         .collect();
     defs.extend(thms);
+    defs.extend(exposed);
     Ok(Expanded {
         defs,
         assumes: vec![],

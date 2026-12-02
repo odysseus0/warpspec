@@ -309,9 +309,36 @@ fn load(
         );
         let expanded = match params.get(&inst.name) {
             Some(ps) => pinst::expand(&inst, ps, &group),
-            None => pinst::check_group(&inst, &group)
-                .and_then(|()| tla_mc::instance::expand(&inst, &group)),
+            None => pinst::check_group(&inst, &group).and_then(|exposed| {
+                let mut x = tla_mc::instance::expand(&inst, &group)?;
+                x.defs.extend(exposed);
+                Ok(x)
+            }),
         };
+        // an operator the instance exposes under its own name must mean the same as any
+        // definition of that name already in scope, which it would otherwise replace
+        let expanded = expanded.and_then(|x| {
+            let exposed = x
+                .defs
+                .iter()
+                .filter(|d| !inst.name.is_empty() && !d.name.contains('!'));
+            for d in exposed {
+                let clash = std::iter::once(&m)
+                    .chain(out.iter())
+                    .flat_map(|y| &y.defs)
+                    .find(|e| e.name == d.name);
+                if let Some(e) = clash
+                    && format!("{:?}{:?}{:?}", e.params, e.op_arity, e.body)
+                        != format!("{:?}{:?}{:?}", d.params, d.op_arity, d.body)
+                {
+                    return Err(format!(
+                        "INSTANCE {}: its operator {} differs from the {} in scope",
+                        inst.module, d.name, d.name
+                    ));
+                }
+            }
+            Ok(x)
+        });
         match expanded {
             Ok(x) => {
                 let group_vars: BTreeSet<&str> = group
@@ -1829,6 +1856,38 @@ mod tests {
                 ],
                 "",
                 "P/1!Get",
+            ),
+            // TLC: assumption holds; \oplus inside L reads L's k of 1, not Main's 0
+            (
+                "infix-constant",
+                &[
+                    (
+                        "Main",
+                        "EXTENDS Naturals\nk == 0\nL == INSTANCE N WITH k <- 1\nASSUME L!Get = 3",
+                    ),
+                    (
+                        "N",
+                        "EXTENDS Naturals\nCONSTANT k\na \\oplus b == a + b + k\nGet == 1 \\oplus 1",
+                    ),
+                ],
+                "",
+                "unknown name L!Get",
+            ),
+            // TLC: assumption false; \oplus inside L is N's sum, not Main's product
+            (
+                "infix-clash",
+                &[
+                    (
+                        "Main",
+                        "EXTENDS Naturals\na \\oplus b == a * b\nL == INSTANCE N\nASSUME L!Get = 1",
+                    ),
+                    (
+                        "N",
+                        "EXTENDS Naturals\na \\oplus b == a + b\nGet == 1 \\oplus 1",
+                    ),
+                ],
+                "",
+                "unknown name L!Get",
             ),
             // TLC: the assumption is false before any state is computed
             (
