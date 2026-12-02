@@ -718,6 +718,22 @@
           "stateDepth": 4
         }
       ]
+    },
+    {
+      "path": "specs/regress/VariantMsgs.tla",
+      "models": [
+        {
+          "path": "specs/regress/VariantMsgs.cfg",
+          "result": "success",
+          "distinctStates": 78,
+          "totalStates": 109,
+          "stateDepth": 13
+        },
+        {
+          "path": "specs/regress/VariantMsgsTrace.cfg",
+          "result": "safety failure: Inv"
+        }
+      ]
     }
   ]
 }

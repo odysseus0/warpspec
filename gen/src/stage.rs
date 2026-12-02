@@ -11,7 +11,7 @@
 //! stays linear in the spec; LLVM removes what a block doesn't use and merges repeats
 
 use crate::cv::{CV, R, Sym, Univ, set_eq};
-use crate::ty::{Lay, Layout, Ty};
+use crate::ty::{Lay, Layout, Ty, clog2};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -37,6 +37,9 @@ pub enum V {
     Elems(Vec<V>),
     /// a set built from runtime sets by a set constructor, kept described like `Sym`
     X(Box<SetX>),
+    /// a record of type `Ty::Var`: the index of its field set in the universe of field sets,
+    /// and every field any of them has, sorted; a field the record lacks holds any value
+    Var(Rc<Univ>, String, Vec<(String, V)>),
 }
 
 /// A set described by runtime parts; it supports membership and ranging over its elements
@@ -541,7 +544,7 @@ fn surely_set(v: &V) -> bool {
         V::C(c) => matches!(c, CV::Set(_) | CV::Sym(_)),
         V::Set(..) | V::Elems(_) | V::X(_) => true,
         V::E(u, _) => u.list.iter().all(|c| matches!(c, CV::Set(_) | CV::Sym(_))),
-        V::I(_) | V::B(_) | V::Rec(_) | V::Fun(_) | V::Tup(_) | V::Seq(..) => false,
+        V::I(_) | V::B(_) | V::Rec(_) | V::Fun(_) | V::Tup(_) | V::Seq(..) | V::Var(..) => false,
     }
 }
 
@@ -703,6 +706,41 @@ fn regraph(like: &V, g: Vec<(CV, V)>) -> V {
         _ => V::Fun(g),
     };
     norm(out)
+}
+
+/// The field set of a record-like value and its fields: a constant set of names for a record
+/// or a function on strings, or a runtime index into the field sets of a variant record
+fn rec_parts(v: &V) -> Option<(V, Vec<(String, V)>)> {
+    if let V::Var(u, c, fs) = v {
+        return Some((V::E(u.clone(), c.clone()), fs.clone()));
+    }
+    if !matches!(v, V::Rec(_) | V::Fun(_) | V::C(CV::Rec(_) | CV::Fun(_))) {
+        return None;
+    }
+    let mut fs = Vec::new();
+    for (k, x) in graph(v)? {
+        let CV::Str(n) = k else {
+            return None;
+        };
+        fs.push((n, x));
+    }
+    fs.sort_by(|a, b| a.0.cmp(&b.0));
+    let names = CV::set(fs.iter().map(|(n, _)| CV::Str(n.clone())).collect());
+    Some((V::C(names), fs))
+}
+
+/// A variant record from its field-set index into `u`; with one field set, a plain record
+fn mk_var(u: Rc<Univ>, code: String, fields: Vec<(String, V)>) -> V {
+    if u.len() == 1 {
+        let names = &u.list[0];
+        return norm(V::Rec(
+            fields
+                .into_iter()
+                .filter(|(n, _)| CV::Str(n.clone()).member(names).unwrap_or(false))
+                .collect(),
+        ));
+    }
+    V::Var(u, code, fields)
 }
 
 impl<'a> Gen<'a> {
@@ -1257,6 +1295,7 @@ impl<'a> Gen<'a> {
                 }
                 acc
             }
+            (Var(..), _) | (_, Var(..)) => self.var_eq(cx, a, b)?,
             (Seq(t, c), Seq(t2, d)) if t == t2 => B(self.t(cx, "bool", format!("{c} == {d}"))),
             (Seq(t, c), Seq(t2, d)) if Self::seq_kin(t, t2) => {
                 let w = Self::seq_wider(t, t2);
@@ -1373,6 +1412,105 @@ impl<'a> Gen<'a> {
         })
     }
 
+    /// Whether a record whose field set is `shape` (a constant set of names or an index into
+    /// a universe of them) has field `f`
+    fn has_field(&self, cx: &mut Cx, shape: &V, f: &str) -> R<V> {
+        let name = CV::Str(f.to_string());
+        Ok(match shape {
+            V::C(names) => V::C(CV::Bool(name.member(names)?)),
+            V::E(u, c) => {
+                let has: Vec<String> = u
+                    .list
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, sh)| name.member(sh).unwrap_or(false))
+                    .map(|(i, _)| i.to_string())
+                    .collect();
+                if has.len() == u.len() {
+                    V::C(CV::Bool(true))
+                } else if has.is_empty() {
+                    V::C(CV::Bool(false))
+                } else {
+                    V::B(self.t(cx, "bool", format!("matches!({c}, {})", has.join(" | "))))
+                }
+            }
+            _ => return Err(format!("field set {shape:?}")),
+        })
+    }
+
+    /// Equality where a side is a variant record: the same field set, and the same value in
+    /// each field that set has, so a field the records lack is never compared
+    fn var_eq(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
+        let parts = |v: &V| match v {
+            V::Var(..) | V::Rec(_) | V::Fun(_) | V::C(_) | V::Tup(_) | V::Seq(..) => {
+                Ok(rec_parts(v))
+            }
+            _ => Err(format!("cannot compare {a:?} and {b:?}")),
+        };
+        // anything else function-like has a domain other than field names
+        let (Some((sa, fa)), Some((sb, fb))) = (parts(a)?, parts(b)?) else {
+            return Ok(V::C(CV::Bool(false)));
+        };
+        let same = self.eq(cx, &sa, &sb)?;
+        let mut acc = same.clone();
+        for (n, x) in &fa {
+            let Some((_, y)) = fb.iter().find(|(m, _)| m == n) else {
+                continue;
+            };
+            // with the same field set, the field is in both or in neither
+            let has = self.has_field(cx, &sa, n)?;
+            let has = self.and(cx, same.clone(), has)?;
+            let e = match &has {
+                V::C(CV::Bool(false)) => continue,
+                V::C(_) => self.eq(cx, x, y)?,
+                V::B(g) => Self::under(cx, g, true, |cx| self.eq(cx, x, y))?,
+                _ => unreachable!(),
+            };
+            let lacks = self.not(cx, has)?;
+            let ok = self.or(cx, lacks, e)?;
+            acc = self.and(cx, acc, ok)?;
+        }
+        Ok(acc)
+    }
+
+    /// IF c THEN a ELSE b where a side is a variant record: the chosen field set, and each
+    /// field from the side that has it, or from both when both may
+    fn var_select(&self, cx: &mut Cx, c: &V, cs: &str, a: &V, b: &V) -> R<V> {
+        let (Some((sa, fa)), Some((sb, fb))) = (rec_parts(a), rec_parts(b)) else {
+            return Err(format!("cannot select between {a:?} and {b:?}"));
+        };
+        let mut list = Vec::new();
+        for sh in [&sa, &sb] {
+            match sh {
+                V::E(w, _) => list.extend(w.list.iter().cloned()),
+                V::C(x) => list.push(x.clone()),
+                _ => unreachable!(),
+            }
+        }
+        let CV::Set(list) = CV::set(list) else {
+            unreachable!()
+        };
+        let u = Rc::new(Univ::new(list));
+        let x = self.enum_code(cx, &sa, &u)?;
+        let y = self.enum_code(cx, &sb, &u)?;
+        let code = self.t(cx, "u64", format!("if {cs} {{ {x} }} else {{ {y} }}"));
+        let mut names: Vec<&String> = fa.iter().chain(&fb).map(|(n, _)| n).collect();
+        names.sort();
+        names.dedup();
+        let mut out = Vec::new();
+        for n in names {
+            let x = fa.iter().find(|(m, _)| m == n).map(|(_, v)| v.clone());
+            let y = fb.iter().find(|(m, _)| m == n).map(|(_, v)| v.clone());
+            let v = match (x, y) {
+                (Some(x), Some(y)) => self.select(cx, c, x, y)?,
+                (Some(v), None) | (None, Some(v)) => v,
+                (None, None) => unreachable!(),
+            };
+            out.push((n.clone(), v));
+        }
+        Ok(mk_var(u, code, out))
+    }
+
     /// IF c THEN a ELSE b, with c a runtime boolean
     pub fn select(&self, cx: &mut Cx, c: &V, a: V, b: V) -> R<V> {
         use V::*;
@@ -1403,6 +1541,7 @@ impl<'a> Gen<'a> {
                 "bool",
                 format!("if {cs} {{ {} }} else {{ {} }}", bv(&a)?, bv(&b)?),
             )),
+            (Var(..), _) | (_, Var(..)) => self.var_select(cx, c, &cs, &a, &b)?,
             (E(..), _) | (_, E(..)) => {
                 // the two sides can come from different universes: select in their union
                 let u = match (&a, &b) {
@@ -2377,6 +2516,12 @@ impl<'a> Gen<'a> {
 
     fn mem_sym(&self, cx: &mut Cx, x: &V, sym: &Sym) -> R<V> {
         use V::*;
+        // a record is a function on its field names, which no arm below compares
+        if let (Var(..), Sym::FuncSet(..)) = (x, sym) {
+            return Err(format!(
+                "membership of a record whose fields vary in {sym:?}"
+            ));
+        }
         Ok(match sym {
             Sym::Int | Sym::Nat | Sym::Str => match x {
                 I(c) if *sym == Sym::Nat => B(self.t(cx, "bool", format!("{c} >= 0"))),
@@ -2509,6 +2654,26 @@ impl<'a> Gen<'a> {
                 _ => C(CV::Bool(false)),
             },
             Sym::RecSet(fs) => match x {
+                Var(..) => {
+                    let (shape, rf) = rec_parts(x).unwrap();
+                    let names = CV::set(fs.iter().map(|(n, _)| CV::Str(n.clone())).collect());
+                    let same = self.eq(cx, &shape, &C(names))?;
+                    if matches!(same, C(CV::Bool(false))) {
+                        return Ok(same);
+                    }
+                    let mut acc = same.clone();
+                    for (n, s) in fs {
+                        let Some((_, v)) = rf.iter().find(|(m, _)| m == n) else {
+                            return Ok(C(CV::Bool(false)));
+                        };
+                        let inside = match &same {
+                            B(g) => Self::under(cx, g, true, |cx| self.mem(cx, v, &C(s.clone())))?,
+                            _ => self.mem(cx, v, &C(s.clone()))?,
+                        };
+                        acc = self.and(cx, acc, inside)?;
+                    }
+                    acc
+                }
                 Rec(rf) => {
                     let mut sorted = fs.clone();
                     sorted.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2871,6 +3036,13 @@ impl<'a> Gen<'a> {
                     .map(|(n, x)| Some((n.clone(), self.ty_of(x)?)))
                     .collect::<Option<_>>()?,
             ),
+            V::Var(u, _, fs) => Ty::Var {
+                shapes: u.clone(),
+                fields: fs
+                    .iter()
+                    .map(|(n, x)| Some((n.clone(), self.ty_of(x)?)))
+                    .collect::<Option<_>>()?,
+            },
             V::C(CV::Rec(_) | CV::Fun(_) | CV::Tup(_)) | V::Fun(_) | V::Tup(_) => {
                 let g = graph(v)?;
                 let kv: Vec<(CV, Ty)> = g
@@ -2948,6 +3120,16 @@ impl<'a> Gen<'a> {
                         .zip(y)
                         .all(|((n, s), (m, t))| n == m && Self::ty_fits(s, t))
             }
+            // each field set of `a` is one of `b`'s, and each field fits `b`'s field
+            (Ty::Rec(x) | Ty::Var { fields: x, .. }, Ty::Var { shapes, fields: y }) => {
+                let sa = match a {
+                    Ty::Var { shapes, .. } => shapes.list.clone(),
+                    _ => vec![CV::set(x.iter().map(|(n, _)| CV::Str(n.clone())).collect())],
+                };
+                sa.iter().all(|sh| shapes.idx.contains_key(sh))
+                    && x.iter()
+                        .all(|(n, s)| y.iter().any(|(m, t)| m == n && Self::ty_fits(s, t)))
+            }
             (Ty::Fun(x), Ty::Fun(y)) => {
                 x.len() == y.len()
                     && x.iter()
@@ -2998,14 +3180,45 @@ impl<'a> Gen<'a> {
                 };
                 Ty::Enum(Rc::new(Univ::new(list)))
             }
-            (Ty::Rec(x), Ty::Rec(y)) if x.len() == y.len() => Ty::Rec(
-                x.iter()
-                    .zip(y)
-                    .map(|((n, s), (m, t))| {
-                        (n == m).then(|| Some((n.clone(), Self::ty_join(s, t)?)))?
-                    })
-                    .collect::<Option<_>>()?,
-            ),
+            (Ty::Rec(x), Ty::Rec(y))
+                if x.len() == y.len() && x.iter().zip(y).all(|((n, _), (m, _))| n == m) =>
+            {
+                Ty::Rec(
+                    x.iter()
+                        .zip(y)
+                        .map(|((n, s), (_, t))| Some((n.clone(), Self::ty_join(s, t)?)))
+                        .collect::<Option<_>>()?,
+                )
+            }
+            // records with different field sets: a variant record over both sides' sets
+            (Ty::Rec(_) | Ty::Var { .. }, Ty::Rec(_) | Ty::Var { .. }) => {
+                let parts = |t: &Ty| match t {
+                    Ty::Var { shapes, fields } => (shapes.list.clone(), fields.clone()),
+                    Ty::Rec(fs) => (
+                        vec![CV::set(
+                            fs.iter().map(|(n, _)| CV::Str(n.clone())).collect(),
+                        )],
+                        fs.clone(),
+                    ),
+                    _ => unreachable!(),
+                };
+                let ((sa, fa), (sb, fb)) = (parts(a), parts(b));
+                let CV::Set(list) = CV::set(sa.into_iter().chain(sb).collect()) else {
+                    unreachable!()
+                };
+                let mut fields = fa;
+                for (n, t) in fb {
+                    match fields.iter_mut().find(|(m, _)| *m == n) {
+                        Some((_, s)) => *s = Self::ty_join(s, &t)?,
+                        None => fields.push((n, t)),
+                    }
+                }
+                fields.sort_by(|x, y| x.0.cmp(&y.0));
+                Ty::Var {
+                    shapes: Rc::new(Univ::new(list)),
+                    fields,
+                }
+            }
             (Ty::Fun(x), Ty::Fun(y)) if x.len() == y.len() => Ty::Fun(
                 x.iter()
                     .zip(y)
@@ -3183,6 +3396,23 @@ impl<'a> Gen<'a> {
                 }
                 norm(V::Fun(out))
             }
+            Ty::Var { shapes, fields } => {
+                let sw = clog2(shapes.len() as u128);
+                let code = self.t(cx, "u64", format!("{raw} & {:#x}", mask(sw)));
+                let mut off = sw;
+                let mut out = Vec::new();
+                for (n, ft) in fields {
+                    let fw = ft.width()?;
+                    let sub = if fw == 0 {
+                        "0u64".to_string()
+                    } else {
+                        self.t(cx, "u64", format!("({raw} >> {off}) & {:#x}", mask(fw)))
+                    };
+                    out.push((n.clone(), self.decode(cx, ft, &sub)?));
+                    off += fw;
+                }
+                mk_var(shapes.clone(), code, out)
+            }
         })
     }
 
@@ -3192,7 +3422,10 @@ impl<'a> Gen<'a> {
         // one of several constants into an aggregate type: each member's encoding, whose
         // checks hold only when the value is that member
         if let V::E(u, c) = v
-            && matches!(t, Ty::Seq { .. } | Ty::Rec(_) | Ty::Fun(_) | Ty::Bool)
+            && matches!(
+                t,
+                Ty::Seq { .. } | Ty::Rec(_) | Ty::Fun(_) | Ty::Var { .. } | Ty::Bool
+            )
         {
             let mut acc: Option<String> = None;
             for (i, x) in u.list.iter().enumerate().rev() {
@@ -3299,6 +3532,45 @@ impl<'a> Gen<'a> {
                     format!("({})", parts.join(" | "))
                 }
             },
+            // the field set's index, then each field the record has; a field it lacks is
+            // zero, so equal records encode the same
+            Ty::Var { shapes, fields } => {
+                let Some((shape, fs)) = rec_parts(v) else {
+                    return Err(format!("expected a record for {t:?}, got {v:?}"));
+                };
+                let mut parts = Vec::new();
+                match &shape {
+                    V::C(x) if !shapes.idx.contains_key(x) => {
+                        want(shapes, x);
+                        self.check(cx, "false".into(), Kind::Overflow);
+                        return Ok("0u64".into());
+                    }
+                    _ => parts.push(self.enum_code(cx, &shape, shapes)?),
+                }
+                let mut off = clog2(shapes.len() as u128);
+                for (n, ft) in fields {
+                    let fw = ft.width()?;
+                    if let Some((_, x)) = fs.iter().find(|(m, _)| m == n) {
+                        let has = self.has_field(cx, &shape, n)?;
+                        let e = match &has {
+                            V::C(CV::Bool(false)) => None,
+                            V::C(_) => Some(self.encode(cx, ft, x)?),
+                            V::B(g) => {
+                                let e = Self::under(cx, g, true, |cx| self.encode(cx, ft, x))?;
+                                Some(format!("(if {g} {{ {e} }} else {{ 0u64 }})"))
+                            }
+                            _ => unreachable!(),
+                        };
+                        if let Some(e) = e
+                            && fw > 0
+                        {
+                            parts.push(format!("({e} << {off})"));
+                        }
+                    }
+                    off += fw;
+                }
+                format!("({})", parts.join(" | "))
+            }
             Ty::Rec(_) | Ty::Fun(_) => {
                 let kv: Vec<(CV, Ty)> = match t {
                     Ty::Rec(fs) => fs
@@ -3338,6 +3610,21 @@ impl<'a> Gen<'a> {
     pub fn encode_const(&self, t: &Ty, v: &CV) -> R<u64> {
         let bad = || format!("initial value {v} does not fit {t:?}");
         Ok(match t {
+            Ty::Var { shapes, fields } => {
+                let CV::Rec(fs) = v else {
+                    return Err(bad());
+                };
+                let names = CV::set(fs.iter().map(|(n, _)| CV::Str(n.clone())).collect());
+                let mut m = *shapes.idx.get(&names).ok_or_else(bad)? as u64;
+                let mut off = clog2(shapes.len() as u128);
+                for (n, ft) in fields {
+                    if let Some((_, x)) = fs.iter().find(|(k, _)| k == n) {
+                        m |= self.encode_const(ft, x)? << off;
+                    }
+                    off += ft.width()?;
+                }
+                m
+            }
             Ty::Int { lo, hi, .. } => {
                 let x = v.as_int()?;
                 if x < lo.unwrap() || x > hi.unwrap() {
@@ -4953,6 +5240,10 @@ impl<'a> Gen<'a> {
         if let V::Seq(t, c) = f {
             return self.seq_get(cx, t, c, k);
         }
+        // r["f"] is r.f
+        if let (V::Var(..), V::C(CV::Str(n))) = (f, k) {
+            return self.field(cx, f, n);
+        }
         if let V::E(u, c) = f {
             let mut acc = None;
             for (i, x) in u.list.iter().enumerate().rev() {
@@ -5079,6 +5370,19 @@ impl<'a> Gen<'a> {
                 .ok_or(format!("no field {f}")),
             V::C(c) => Ok(V::C(c.field(f)?)),
             V::E(..) => self.apply(cx, r, &V::C(CV::Str(f.to_string()))),
+            V::Var(u, c, fs) => {
+                let x = fs
+                    .iter()
+                    .find(|(n, _)| n == f)
+                    .map(|(_, v)| v.clone())
+                    .ok_or(format!("no field {f}"))?;
+                // a record without the field is TLC's error where it is read
+                let has = self.has_field(cx, &V::E(u.clone(), c.clone()), f)?;
+                if !matches!(has, V::C(CV::Bool(true))) {
+                    self.check(cx, bv(&has)?, Kind::Error);
+                }
+                Ok(x)
+            }
             _ => Err(format!("field {f} of {r:?}")),
         }
     }
@@ -5541,6 +5845,31 @@ impl<'a> Gen<'a> {
         };
         if let V::Seq(t, c) = &v {
             return self.seq_except(cx, env, t, c, &key, rest, e);
+        }
+        // a variant record changes the field where it has it, and is unchanged where it
+        // lacks it, as a function is for a key outside its domain
+        if let V::Var(u, c, fs) = &v {
+            let V::C(CV::Str(f)) = &key else {
+                return Err(format!("EXCEPT on a record whose fields vary, at {key:?}"));
+            };
+            let Some(i) = fs.iter().position(|(n, _)| n == f) else {
+                return Ok(v);
+            };
+            let old = fs[i].1.clone();
+            let has = self.has_field(cx, &V::E(u.clone(), c.clone()), f)?;
+            let new = match &has {
+                V::C(CV::Bool(false)) => return Ok(v),
+                V::C(_) => self.except(cx, env, old, rest, e)?,
+                V::B(g) => {
+                    let upd =
+                        Self::under(cx, g, true, |cx| self.except(cx, env, old.clone(), rest, e))?;
+                    self.select(cx, &has, upd, old)?
+                }
+                _ => unreachable!(),
+            };
+            let mut fs = fs.clone();
+            fs[i].1 = new;
+            return Ok(V::Var(u.clone(), c.clone(), fs));
         }
         let v = match v {
             V::E(..) => self.unpack_enum(cx, v)?,

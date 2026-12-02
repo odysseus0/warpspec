@@ -29,6 +29,10 @@ const FIXTURE_LOGS: &[(&str, &str)] = &[
         "specs/regress/TraceValues.cfg",
         "regress/trace_values-w1.log",
     ),
+    (
+        "specs/regress/VariantMsgsTrace.cfg",
+        "regress/variant_msgs_trace-w1.log",
+    ),
 ];
 
 /// Options for `cargo xtask verify traces`

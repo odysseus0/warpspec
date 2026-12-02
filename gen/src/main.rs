@@ -744,6 +744,15 @@ fn describe(t: &Ty) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Ty::Var { shapes, fields } => format!(
+            "one of {} records [{}]",
+            shapes.len(),
+            fields
+                .iter()
+                .map(|(n, t)| format!("{n}: {}", describe(t)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         Ty::Fun(kv) => {
             let first = kv.first().map(|(_, t)| describe(t)).unwrap_or_default();
             if kv.iter().all(|(_, t)| describe(t) == first) {
@@ -1702,7 +1711,7 @@ fn type_set<'a>(g: &Gen<'a>, env: &Env<'a>, v: &str, a: &'a Ast) -> Option<CV> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, compile};
+    use super::{Args, Report, compile};
     use clap::Parser;
     use std::collections::BTreeMap;
 
@@ -1753,6 +1762,11 @@ mod tests {
 
     /// Writes `files` (module name, body) and the cfg into a fresh directory and compiles Main
     fn compile_main(case: &str, files: &[(&str, &str)], cfg: &str) -> color_eyre::Result<()> {
+        compile_report(case, files, cfg).map(|_| ())
+    }
+
+    /// `compile_main`, keeping the report of what the generator inferred
+    fn compile_report(case: &str, files: &[(&str, &str)], cfg: &str) -> color_eyre::Result<Report> {
         let dir = std::env::temp_dir().join(format!("tla-gpu-gen-{case}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (name, body) in files {
@@ -1766,7 +1780,7 @@ mod tests {
             dir.join("Main.cfg").to_str().unwrap(),
             dir.join("out.rs").to_str().unwrap(),
         ]);
-        let r = compile(&args, &BTreeMap::new()).map(|_| ());
+        let r = compile(&args, &BTreeMap::new()).map(|(_, report)| report);
         std::fs::remove_dir_all(&dir).unwrap();
         r
     }
@@ -1996,6 +2010,43 @@ mod tests {
                 .unwrap_or_else(|| panic!("{case} must be refused"));
             assert!(format!("{err:?}").contains(want), "{case}: {err:?}");
         }
+    }
+
+    /// A union of record sets types its members as one variant record, while any other union
+    /// that mixes in an infinite set leaves the type to be inferred from Init, as before
+    #[test]
+    fn unions_type_records_as_variants_and_others_from_init() {
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+        let msgs = compile_report(
+            "unionrecs",
+            &[(
+                "Main",
+                "EXTENDS Naturals\nVARIABLE m\nMsg == [t : {\"a\"}] \\cup [t : {\"b\"}, q : Nat]\nInit == m = [t |-> \"a\"]\nNext == m' = IF m.t = \"a\" THEN [t |-> \"b\", q |-> 2] ELSE [t |-> \"a\"]\nTypeOK == m \\in Msg",
+            )],
+            cfg,
+        )
+        .expect("a union of record sets is a variant record");
+        assert!(
+            msgs.types.iter().any(|t| t.contains("one of 2 records")),
+            "{:?}",
+            msgs.types
+        );
+        let buf = compile_report(
+            "unionint",
+            &[(
+                "Main",
+                "EXTENDS Naturals\nVARIABLE b\nInit == b = [i \\in 1..2 |-> \"none\"]\nNext == b' = [b EXCEPT ![1] = \"none\"]\nTypeOK == b \\in [1..2 -> {\"none\"} \\cup Int]",
+            )],
+            cfg,
+        )
+        .expect("a union with Int falls back to Init's values");
+        assert!(
+            buf.notes
+                .iter()
+                .any(|n| n.contains("b: the invariant's set has no encoding")),
+            "{:?}",
+            buf.notes
+        );
     }
 
     /// CommunityModules and TLCExt load from the generator itself when no --lib is given, and
