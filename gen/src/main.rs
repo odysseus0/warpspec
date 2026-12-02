@@ -936,6 +936,9 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
         g.conjuncts(&d.body, &None, &mut inv_conj).map_err(e)?;
     }
     let mut types: Vec<(String, Ty)> = Vec::new();
+    // variables typed from Init's values rather than an invariant, which a successor's value
+    // may widen
+    let mut inferred: HashSet<String> = HashSet::new();
     // Init's constant values, for variables TypeOK does not describe
     let mut init_vals: Option<HashMap<String, Vec<CV>>> = None;
     for v in &g.vars {
@@ -992,6 +995,7 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
                     .get(v)
                     .cloned()
                     .unwrap_or_default();
+                inferred.insert(v.clone());
                 let t = Ty::infer(v, &vals, extra).map_err(|m| eyre!("no `{v} \\in S` or `{v} \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: {m}"))?;
                 notes.push(format!(
                     "{v}: type inferred from Init and widened from Next ({})",
@@ -1217,7 +1221,12 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
         let mut missing = Vec::new();
         for (n, l) in &lay.vars {
             match b.assigns.get(n).cloned() {
-                Some(v) => g.write_lay(&mut b, l, &v, &mut writes).map_err(e)?,
+                Some(v) => {
+                    if inferred.contains(n) {
+                        stage::want_seq(n, l, &v);
+                    }
+                    g.write_lay(&mut b, l, &v, &mut writes).map_err(e)?
+                }
                 None => missing.push(n.clone()),
             }
         }

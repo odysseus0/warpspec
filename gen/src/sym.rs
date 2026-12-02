@@ -246,6 +246,74 @@ impl Emit<'_> {
         })
     }
 
+    /// The bit fields of a value of type `t` packed at `src` within a leaf, each as
+    /// (source offset, offset of its image, width, remap table or u32::MAX), so a
+    /// sequence element moves field by field as its own leaves would
+    fn parts(
+        &mut self,
+        t: &Ty,
+        src: u32,
+        dst: u32,
+        path: &str,
+        out: &mut Vec<(u32, u32, u32, u32)>,
+    ) -> R<()> {
+        let w = t.width()?;
+        if w == 0 {
+            return Ok(());
+        }
+        if self.fixed(t, path)? {
+            out.push((src, dst, w, u32::MAX));
+            return Ok(());
+        }
+        match t {
+            Ty::Enum(u) => {
+                let m = remap(u, self.p, path)?;
+                out.push((src, dst, w, self.table(&m, w)));
+            }
+            // bit i of the set holds element i, whose image is element m[i]
+            Ty::Set(u) => {
+                for (i, j) in remap(u, self.p, path)?.into_iter().enumerate() {
+                    out.push((src + i as u32, dst + j as u32, 1, u32::MAX));
+                }
+            }
+            Ty::Rec(fs) => {
+                let mut off = 0;
+                for (n, ft) in fs {
+                    self.parts(ft, src + off, dst + off, &format!("{path}.{n}"), out)?;
+                    off += ft.width()?;
+                }
+            }
+            Ty::Fun(kv) => {
+                let mut offs = Vec::new();
+                let mut off = 0;
+                for (_, ft) in kv {
+                    offs.push(off);
+                    off += ft.width()?;
+                }
+                for (i, (k, ft)) in kv.iter().enumerate() {
+                    let k2 = apply(k, self.p);
+                    let Some(j) = kv.iter().position(|(k, _)| *k == k2) else {
+                        return Err(format!(
+                            "{path}: domain holds {k} but not its symmetric image {k2}"
+                        ));
+                    };
+                    if encoding(ft) != encoding(&kv[j].1) {
+                        return Err(format!(
+                            "{path}[{k}]: its type differs from its symmetric image's, so SYMMETRY does not apply"
+                        ));
+                    }
+                    self.parts(ft, src + offs[i], dst + offs[j], &format!("{path}[{k}]"), out)?;
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "{path}: SYMMETRY over a sequence element of {t:?} is not supported"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Moves the image of the value at `src` into `dst`, which has the same type
     fn mv(&mut self, src: &Lay, dst: &Lay, path: &str) -> R<()> {
         match (src, dst) {
@@ -285,14 +353,9 @@ impl Emit<'_> {
                         cap: Some(cap),
                         ..
                     } => {
-                        let Ty::Enum(u) = &**elem else {
-                            return Err(format!(
-                                "{path}: SYMMETRY over a sequence of {elem:?} is not supported"
-                            ));
-                        };
-                        let m = remap(u, self.p, path)?;
+                        let mut parts = Vec::new();
+                        self.parts(elem, 0, 0, &format!("{path}[_]"), &mut parts)?;
                         let ew = elem.width()?;
-                        let tab = self.table(&m, ew);
                         let lw = crate::ty::clog2(*cap as u128 + 1);
                         let at = |p: &Pos, off: u32, width: u32| Pos {
                             id: p.id,
@@ -301,15 +364,17 @@ impl Emit<'_> {
                             width,
                         };
                         self.copy(&at(a, 0, lw), &at(b, 0, lw), u32::MAX, NO_COND);
-                        // only positions below the length are remapped; padding stays 0
+                        // only positions below the length are moved; padding stays 0
                         for i in 0..*cap {
                             let off = lw + ew * i as u32;
-                            self.copy(
-                                &at(a, off, ew),
-                                &at(b, off, ew),
-                                tab,
-                                (a.w, a.off, lw, i as i64),
-                            );
+                            for &(src, dst, width, tab) in &parts {
+                                self.copy(
+                                    &at(a, off + src, width),
+                                    &at(b, off + dst, width),
+                                    tab,
+                                    (a.w, a.off, lw, i as i64),
+                                );
+                            }
                         }
                     }
                     t => {

@@ -516,6 +516,20 @@ pub fn want(u: &Univ, x: &CV) {
     }
 }
 
+/// Files a request to type `var` as a sequence when its type, inferred from a tuple Init
+/// gives it, is a function on 1..n but a successor stores a sequence of another length
+pub fn want_seq(var: &str, lay: &Lay, v: &V) {
+    let Lay::Fun(kv) = lay else { return };
+    let on_1n = kv.iter().enumerate().all(|(i, (k, _))| *k == CV::Int(i as i64 + 1));
+    let other = match v {
+        V::Seq(..) => true,
+        _ => seq_graph(v).is_some_and(|g| g.len() != kv.len()),
+    };
+    if on_1n && other {
+        WIDEN.with(|w| w.borrow_mut().push((format!("{var}#seq"), CV::Bool(true))));
+    }
+}
+
 /// One constant of the same shape as a runtime value, to infer its type from: the least
 /// value a runtime integer can take (or zero when unbounded), and the first of an enum
 fn shape(g: &Gen, v: &V) -> Option<CV> {
@@ -5390,24 +5404,48 @@ impl<'a> Gen<'a> {
     fn select_seq(&self, cx: &mut Cx, s: &V, op: &Bind<'a>) -> R<V> {
         let V::Seq(t, c) = s else {
             let g = seq_graph(s).ok_or_else(|| format!("SelectSeq of a non-sequence {s:?}"))?;
-            let mut keep = Vec::new();
+            let mut kept = Vec::new();
             for (_, x) in g {
-                match self.call_vals(cx, op, vec![x.clone()])? {
-                    V::C(CV::Bool(true)) => keep.push(x),
-                    V::C(CV::Bool(false)) => {}
-                    _ => return Err("SelectSeq of a literal sequence with a runtime test".into()),
-                }
+                let pass = self.call_vals(cx, op, vec![x.clone()])?;
+                kept.push((pass, x));
             }
-            return Ok(norm(V::Tup(keep)));
+            if kept.iter().all(|(p, _)| matches!(p, V::C(CV::Bool(_)))) {
+                let keep = kept
+                    .into_iter()
+                    .filter(|(p, _)| matches!(p, V::C(CV::Bool(true))))
+                    .map(|(_, x)| x);
+                return Ok(norm(V::Tup(keep.collect())));
+            }
+            // a runtime test leaves the length unknown, so the result is a packed sequence
+            // as long as the literal, of elements of a type every one of them fits
+            let mut elem: Option<Ty> = None;
+            for (_, x) in &kept {
+                let xt = self.ty_of(x).ok_or_else(|| {
+                    format!("SelectSeq of a literal sequence whose element has no packed type: {x:?}")
+                })?;
+                elem = Some(match elem {
+                    None => xt,
+                    Some(e) => Self::ty_join(&e, &xt).ok_or_else(|| {
+                        format!("SelectSeq of a literal sequence whose elements have no common packed type: {e:?} and {xt:?}")
+                    })?,
+                });
+            }
+            let t = Rc::new(Ty::Seq {
+                elem: Box::new(elem.expect("a runtime test has an element")),
+                cap: Some(kept.len()),
+                cap_c: false,
+            });
+            if t.width()? > 64 {
+                return Err(format!(
+                    "SelectSeq of a literal sequence of {} elements does not fit a word",
+                    kept.len()
+                ));
+            }
+            return self.pack_kept(cx, &t, kept);
         };
-        let (lw, ew, cap) = Self::seq_parts(t);
-        let Ty::Seq { elem, .. } = &**t else {
-            unreachable!()
-        };
+        let (_, _, cap) = Self::seq_parts(t);
         let len = self.seq_len(cx, t, c);
-        // each kept element goes in the next free slot; the length field in the low bits
-        // counts them, and never passes Len(s), so it never carries into the elements
-        let mut acc = "0u64".to_string();
+        let mut kept = Vec::new();
         for k in 1..=cap {
             let x = self.seq_at(cx, t, c, &V::C(CV::Int(k as i64)))?;
             let inside = self.arith(cx, "<=", V::C(CV::Int(k as i64)), len.clone())?;
@@ -5422,7 +5460,21 @@ impl<'a> Gen<'a> {
                 cx.conds.pop();
             }
             let pass = pass?;
-            let keep = self.and(cx, inside, pass)?;
+            kept.push((self.and(cx, inside, pass)?, x));
+        }
+        self.pack_kept(cx, t, kept)
+    }
+
+    /// The packed sequence of type `t` of each `x` whose `keep` holds, in order
+    fn pack_kept(&self, cx: &mut Cx, t: &Rc<Ty>, kept: Vec<(V, V)>) -> R<V> {
+        let (lw, ew, _) = Self::seq_parts(t);
+        let Ty::Seq { elem, .. } = &**t else {
+            unreachable!()
+        };
+        // each kept element goes in the next free slot; the length field in the low bits
+        // counts them, and never passes the capacity, so it never carries into the elements
+        let mut acc = "0u64".to_string();
+        for (keep, x) in kept {
             if matches!(keep, V::C(CV::Bool(false))) {
                 continue;
             }

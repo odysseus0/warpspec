@@ -295,12 +295,14 @@ impl Ty {
                 }
                 Ty::Rec(out)
             }
-            // a tuple that is empty or whose length differs between initial states is a
+            // a tuple that is empty, whose length differs between initial states, or that a
+            // successor replaces with a sequence of another length (`stage::want_seq`), is a
             // sequence; its elements' type widens from what Next appends, and its length is
             // bounded by an invariant or CONSTRAINT, or else by what one word holds
             CV::Tup(_)
                 if vals.iter().all(|v| matches!(v, CV::Tup(_)))
-                    && vals.iter().any(|v| !matches!(v, CV::Tup(x) if !x.is_empty() && x.len() == first_len(vals))) =>
+                    && (vals.iter().any(|v| !matches!(v, CV::Tup(x) if !x.is_empty() && x.len() == first_len(vals)))
+                        || !more(&format!("{path}#seq")).is_empty()) =>
             {
                 let t = format!("{path}[_]");
                 let elems: Vec<CV> = vals.iter().flat_map(|v| if let CV::Tup(x) = v { x.clone() } else { unreachable!() }).collect();
