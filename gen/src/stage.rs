@@ -1504,6 +1504,13 @@ impl<'a> Gen<'a> {
                 ));
                 self.select_set(cx, &cs, &a, &b, u)?
             }
+            // a set of runtime elements: a bitset over every value its elements may take
+            (C(CV::Set(_)) | Elems(_), C(CV::Set(_)) | Elems(_)) => {
+                let u = self
+                    .elems_univ(&[&a, &b])
+                    .ok_or_else(|| format!("cannot select between {a:?} and {b:?}"))?;
+                self.select_set(cx, &cs, &a, &b, u)?
+            }
             _ => {
                 let same_dom = match (graph(&a), graph(&b)) {
                     (Some(g), Some(h)) => g.iter().map(|(k, _)| k).eq(h.iter().map(|(k, _)| k)),
@@ -5021,7 +5028,10 @@ impl<'a> Gen<'a> {
                 }
             });
         }
-        acc.ok_or("application of an empty function".into())
+        // an empty function has no argument, so applying it is TLC's error wherever it happens
+        acc.ok_or(crate::cv::eval_error(
+            "application of an empty function".into(),
+        ))
     }
 
     /// Raises TLC's error for a runtime argument outside a function's domain `dom`: a range

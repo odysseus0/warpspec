@@ -754,6 +754,22 @@
           "stateDepth": 4
         }
       ]
+    },
+    {
+      "path": "specs/regress/EmptyApply.tla",
+      "models": [
+        {
+          "path": "specs/regress/EmptyApply.cfg",
+          "result": "success",
+          "distinctStates": 4,
+          "totalStates": 5,
+          "stateDepth": 4
+        },
+        {
+          "path": "specs/regress/EmptyApplyReached.cfg",
+          "result": "evaluation error: Inv"
+        }
+      ]
     }
   ]
 }
