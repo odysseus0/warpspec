@@ -56,7 +56,7 @@ pub fn parse(src: &str) -> PResult<Module> {
     let result = parser.module();
     let Some(lex_error) = lexed.error else {
         return match (result, parser.deferred) {
-            (Ok(_), Some(deferred)) => Err(deferred),
+            (Ok(_), Some(deferred)) => Err(deferred.error),
             (result, _) => result,
         };
     };
@@ -84,6 +84,12 @@ struct Junction {
     column: u32,
 }
 
+/// A semantic error found while parsing, with the node SANY's generator finds it at
+struct Deferred {
+    node: Range,
+    error: ParseError,
+}
+
 pub(crate) struct Parser<'a> {
     src: &'a str,
     toks: Vec<Token>,
@@ -94,8 +100,9 @@ pub(crate) struct Parser<'a> {
     /// Whether the parser has looked at the last token while `cut`, at which point SANY's
     /// lexer would have reported the error
     reached_cut: Cell<bool>,
-    /// The first semantic error found while parsing, see [`Parser::defer_semantic`]
-    deferred: Option<ParseError>,
+    /// The semantic error found while parsing that SANY reports first, see
+    /// [`Parser::defer_semantic`]
+    deferred: Option<Deferred>,
     pos: usize,
     junctions: Vec<Junction>,
     /// For each open junction item, the leftmost column of the tokens it holds (outside
@@ -176,14 +183,24 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Records an error SANY reports from its semantic pass for a tree its parser builds;
-    /// [`parse`] returns the first one if the module parses
-    fn defer_semantic(&mut self, range: Range, message: &str) {
-        if self.deferred.is_none() {
-            self.deferred = Some(ParseError {
-                range: Some(range),
-                message: message.to_owned(),
-                phase: Phase::Semantic,
+    /// Records an error at `at` that SANY reports from its semantic pass for the tree `node`
+    /// its parser builds; [`parse`] returns the one SANY reports first if the module parses
+    fn defer_semantic(&mut self, node: Range, at: Range, message: &str) {
+        // SANY's generator walks top-down and stops at such a node, so an error at a node
+        // enclosing the one found so far comes first, while the parser finishes inner nodes
+        // first
+        let first = self.deferred.as_ref().is_none_or(|found| {
+            (node.begin_line, node.begin_col) <= (found.node.begin_line, found.node.begin_col)
+                && (node.end_line, node.end_col) >= (found.node.end_line, found.node.end_col)
+        });
+        if first {
+            self.deferred = Some(Deferred {
+                node,
+                error: ParseError {
+                    range: Some(at),
+                    message: message.to_owned(),
+                    phase: Phase::Semantic,
+                },
             });
         }
     }

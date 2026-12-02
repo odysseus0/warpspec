@@ -886,12 +886,21 @@ fn lex_into(src: &str, tokens: &mut Vec<Token>) -> Result<(), LexError> {
                 Ok(len) => offer(len, Tk::Str),
                 Err(bad) => {
                     // JavaCC reports the position of the first character no token can take,
-                    // tab stops applied, or of the last character at the end of the text
+                    // tab stops applied, after which it reads once more; when that read hits
+                    // the end of the text, it moves one column right, or to column 0 of the
+                    // next line after a line break
                     let mut at = cur.clone();
                     while at.pos <= cur.pos + bad && at.bump().is_some() {}
+                    let (line, col) = if at.pos < src.len() {
+                        (at.line, at.column)
+                    } else if at.prev_lf || at.prev_cr {
+                        (at.line + 1, 0)
+                    } else {
+                        (at.line, at.column + 1)
+                    };
                     return Err(LexError {
-                        line: at.line,
-                        col: at.column,
+                        line,
+                        col,
                         message: "malformed or unterminated string".to_owned(),
                     });
                 }

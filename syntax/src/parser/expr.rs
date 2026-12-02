@@ -452,9 +452,13 @@ impl<'a> Parser<'a> {
     /// with no function, which its semantic pass rejects at the bracket, so the error is
     /// deferred until the module has parsed and the tree gets a stand-in
     fn bare_bracket(&mut self, open: Token, args: Vec<Expr>, close: Range) -> Expr {
-        self.defer_semantic(open.range(), "unsupported expression type `[`");
+        let range = span(open.range(), close);
+        self.defer_semantic(range, open.range(), "unsupported expression type `[`");
+        // SANY's `SBracketCases` makes function application the last operator, which a
+        // label's precedence check reads
+        self.last_op = Some(ops::fcn_op());
         Expr {
-            range: span(open.range(), close),
+            range,
             kind: ExprKind::Tuple(args),
         }
     }
@@ -815,9 +819,8 @@ impl<'a> Parser<'a> {
         Ok(self.reduced_expression_hooked()?.0)
     }
 
-    /// `ReducedExpression`, also returning SANY's `FairnessHook`: the arguments of the last
-    /// name of a `NoOpExtension`, which `WF_v(A)` lexes as `v(A)`
-    fn reduced_expression_hooked(&mut self) -> PResult<(Expr, Option<OpArgs>)> {
+    /// `ReducedExpression`, also returning what SANY's `FairnessHook` holds
+    fn reduced_expression_hooked(&mut self) -> PResult<(Expr, Hook)> {
         match self.kind() {
             Tk::Ident => {
                 let start = self.peek().range();
@@ -847,7 +850,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 let last = path.last_mut().expect("one element");
-                let hook = last.args.take();
+                let hook = last.args.take().map_or(Hook::Unlinkable, Hook::Args);
                 last.range = match &last.kind {
                     PathKind::Name(ident) => ident.range,
                     _ => last.range,
@@ -861,18 +864,18 @@ impl<'a> Parser<'a> {
                     hook,
                 ))
             }
-            Tk::LParen => Ok((self.paren_expr()?, None)),
-            Tk::LBc => Ok((self.brace_cases()?, None)),
+            Tk::LParen => Ok((self.paren_expr()?, Hook::Linkable)),
+            Tk::LBc => Ok((self.brace_cases()?, Hook::Linkable)),
             Tk::LSb => {
                 let open = self.peek();
                 match self.s_bracket_cases()? {
-                    Bracket::Expr(expr) => Ok((expr, None)),
+                    Bracket::Expr(expr) => Ok((expr, Hook::Linkable)),
                     Bracket::FcnArgs(args, close) => {
-                        Ok((self.bare_bracket(open, args, close), None))
+                        Ok((self.bare_bracket(open, args, close), Hook::Unlinkable))
                     }
                 }
             }
-            Tk::Lab => Ok((self.tuple_or_action()?, None)),
+            Tk::Lab => Ok((self.tuple_or_action()?, Hook::Linkable)),
             _ => self.unexpected("an identifier or bracketed expression"),
         }
     }
@@ -886,7 +889,7 @@ impl<'a> Parser<'a> {
             let action = self.expression()?;
             let close = self.expect(Tk::RParen, ")")?;
             let sub = match hook {
-                Some(args) => {
+                Hook::Args(args) => {
                     // `WF_f(x)(A)`: the hooked arguments belong to the subscript
                     let ExprKind::Name(mut gid) = sub.kind else {
                         unreachable!("a hook only comes from a name")
@@ -898,14 +901,12 @@ impl<'a> Parser<'a> {
                         range: sub.range,
                     }
                 }
-                None => {
-                    if matches!(sub.kind, ExprKind::Name(_)) {
-                        return self.error_at(
-                            tok,
-                            "error in fairness expression: could not link arguments",
-                        );
-                    }
-                    sub
+                Hook::Linkable => sub,
+                Hook::Unlinkable => {
+                    return self.error_at(
+                        tok,
+                        "error in fairness expression: could not link arguments",
+                    );
                 }
             };
             return Ok(Expr {
@@ -918,8 +919,10 @@ impl<'a> Parser<'a> {
             });
         }
         match hook {
-            None => self.error_at(tok, "ill-structured fairness expression"),
-            Some(mut args) if args.items.len() == 1 => {
+            Hook::Linkable | Hook::Unlinkable => {
+                self.error_at(tok, "ill-structured fairness expression")
+            }
+            Hook::Args(mut args) if args.items.len() == 1 => {
                 let action = match args.items.pop().expect("one argument") {
                     OpOrExpr::Expr(expr) => expr,
                     // SANY's parser takes any argument here and its semantic pass rejects
@@ -927,6 +930,7 @@ impl<'a> Parser<'a> {
                     other => {
                         let range = other.range();
                         self.defer_semantic(
+                            range,
                             range,
                             "an operator used where an expression is required",
                         );
@@ -945,7 +949,7 @@ impl<'a> Parser<'a> {
                     },
                 })
             }
-            Some(_) => self.error_at(tok, "error in fairness expression"),
+            Hook::Args(_) => self.error_at(tok, "error in fairness expression"),
         }
     }
 
@@ -1133,6 +1137,17 @@ impl<'a> Parser<'a> {
             self.proof_levels[self.proof_depth as usize]
         }
     }
+}
+
+/// What SANY's `FairnessHook` holds after a `ReducedExpression`, which decides what may
+/// follow `WF_v` or `SF_v`
+enum Hook {
+    /// The arguments of the last name of a `NoOpExtension`, as `WF_v(A)` lexes `v(A)`
+    Args(OpArgs),
+    /// Nothing, after a kind of expression SANY attaches a following `(A)` to
+    Linkable,
+    /// Nothing, after a name or a bare bracket, which a following `(A)` can't attach to
+    Unlinkable,
 }
 
 /// What `SBracketCases` produced: a full expression, or the argument list of a function
