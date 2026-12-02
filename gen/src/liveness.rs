@@ -489,7 +489,7 @@ fn action<'a>(
         oks.extend(
             b.checks
                 .iter()
-                .filter(|(ok, k)| !k.prunes() && ok != "true")
+                .filter(|(ok, k)| *k != Kind::Constrained && ok != "true")
                 .map(|(ok, _)| format!("({ok})")),
         );
         moved = g.not(out, same.clone())?;
@@ -543,8 +543,10 @@ fn action<'a>(
         if b.failed.is_some() {
             oks.push(format!("!({gc}) || (false)"));
         }
+        // an Append past a CONSTRAINT cap (Kind::Truncated) drops its element, so a property
+        // reading it would see the wrong value: the run stops instead, as on an overflow
         for (ok, k) in &b.checks {
-            if *k == Kind::Overflow && ok != "true" {
+            if matches!(k, Kind::Overflow | Kind::Truncated) && ok != "true" {
                 oks.push(format!("!({gc}) || ({ok})"));
             }
         }
@@ -568,7 +570,7 @@ fn action<'a>(
         oks.extend(
             b.checks
                 .iter()
-                .filter(|(ok, k)| !k.prunes() && ok != "true")
+                .filter(|(ok, k)| *k != Kind::Constrained && ok != "true")
                 .map(|(ok, _)| format!("!({open}) || ({ok})")),
         );
         acc = g.or(out, acc, same)?;
@@ -1003,7 +1005,7 @@ impl<'a> Live<'a> {
                 AtomKind::Pred => g.ev(&mut cx, &at.env, at.ast).and_then(|v| {
                     let oks = cx.checks[first..]
                         .iter()
-                        .filter(|(_, k)| !k.prunes())
+                        .filter(|(_, k)| *k != Kind::Constrained)
                         .map(|(c, _)| format!("({c})"))
                         .collect();
                     Ok((code(v)?, oks))

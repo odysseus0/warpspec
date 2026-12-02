@@ -211,13 +211,7 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
         Backend::Cpu => "cpu".to_string(),
         Backend::Gpu(tc) => format!("gpu-{}", tc.arch),
     };
-    let key = cache::hash_parts([
-        runtime::hash().as_bytes(),
-        arch.as_bytes(),
-        runner::MODEL_NAME.as_bytes(),
-        generated.source.as_bytes(),
-    ])[..20]
-        .to_string();
+    let key = runner::cache_key(&arch, &generated.source);
     let model_dir = if opts.no_cache {
         scratch.path().to_path_buf()
     } else {
