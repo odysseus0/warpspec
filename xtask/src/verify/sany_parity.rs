@@ -36,7 +36,7 @@ pub const LIBRARY: &[&str] = &["third_party/CommunityModules/modules", "tools/tl
 pub const HEADER: &str = "file\tsany\trust\tverdict\tstructure\tdetail";
 
 /// The header `syntax/parity-known.tsv` must start with
-pub const KNOWN_HEADER: &str = "file\tsany\trust\tstructure\treason";
+pub const KNOWN_HEADER: &str = "file\tsany\trust\tstructure\tdetail\treason";
 
 /// The banner SANY prints before it reads anything, which tells a SANY verdict apart from a
 /// JVM that never got as far as running it
@@ -188,12 +188,24 @@ struct Known {
     sany: SanyVerdict,
     rust: RustVerdict,
     structure: Structure,
+    /// Text the row's detail must contain, such as the oracle's error, so another failure
+    /// with the same verdicts is not covered
+    detail: String,
     reason: String,
 }
 
 impl Known {
-    fn matches(&self, sany: SanyVerdict, rust: RustVerdict, structure: Structure) -> bool {
-        self.sany == sany && self.rust == rust && self.structure == structure
+    fn matches(
+        &self,
+        sany: SanyVerdict,
+        rust: RustVerdict,
+        structure: Structure,
+        detail: &str,
+    ) -> bool {
+        self.sany == sany
+            && self.rust == rust
+            && self.structure == structure
+            && detail.contains(&self.detail)
     }
 }
 
@@ -338,9 +350,10 @@ fn relative(root: &Path, file: &Path) -> String {
         .into_owned()
 }
 
-/// `syntax/parity-known.tsv`: after a [`KNOWN_HEADER`] row, `file\tsany\trust\tstructure\treason`
-/// rows for mismatches left on purpose; a row is `known` only when its SANY verdict, Rust verdict
-/// and structure all equal the listed ones. A missing file lists nothing
+/// `syntax/parity-known.tsv`: after a [`KNOWN_HEADER`] row,
+/// `file\tsany\trust\tstructure\tdetail\treason` rows for mismatches left on purpose; a row is
+/// `known` only when its SANY verdict, Rust verdict and structure all equal the listed ones and
+/// its detail contains the listed text. A missing file lists nothing
 fn known_mismatches(root: &Path) -> Result<BTreeMap<String, Known>> {
     let path = root.join("syntax/parity-known.tsv");
     let Ok(text) = fs::read_to_string(&path) else {
@@ -364,10 +377,13 @@ fn parse_known(text: &str) -> Result<BTreeMap<String, Known>> {
         if line.trim().is_empty() || line.starts_with('#') {
             continue;
         }
-        let fields: Vec<&str> = line.splitn(5, '\t').collect();
-        let [file, sany, rust, structure, reason] = fields[..] else {
-            bail!("line {n} has {} fields, not 5", fields.len());
+        let fields: Vec<&str> = line.splitn(6, '\t').collect();
+        let [file, sany, rust, structure, detail, reason] = fields[..] else {
+            bail!("line {n} has {} fields, not 6", fields.len());
         };
+        if detail.is_empty() {
+            bail!("line {n}: the detail text is empty, which would match any failure");
+        }
         let Some(sany) = SanyVerdict::parse(sany) else {
             bail!("line {n}: {sany:?} is not a SANY verdict");
         };
@@ -385,6 +401,7 @@ fn parse_known(text: &str) -> Result<BTreeMap<String, Known>> {
             sany,
             rust,
             structure,
+            detail: detail.to_owned(),
             reason: reason.to_owned(),
         };
         if known.insert(file.to_owned(), entry).is_some() {
@@ -404,7 +421,7 @@ fn stamp(path: &Path) -> Result<String> {
     Ok(format!("{}:{mtime}", meta.len()))
 }
 
-/// A hash of every module under the library directories (path, size and mtime), computed once
+/// A hash of every module under the library directories (path and contents), computed once
 /// per run because SANY resolves any module a spec extends or instantiates from there
 fn library_stamp(library: &[PathBuf]) -> Result<String> {
     let mut hash = Sha256::new();
@@ -418,7 +435,7 @@ fn library_stamp(library: &[PathBuf]) -> Result<String> {
         for module in modules {
             hash.update(module.as_os_str().as_encoded_bytes());
             hash.update([0]);
-            hash.update(stamp(&module)?.as_bytes());
+            hash.update(fs::read(&module)?);
             hash.update([0]);
         }
         hash.update([1]);
@@ -456,8 +473,11 @@ impl Oracle<'_> {
             return Ok(run);
         }
         let run = self.run_fresh(file)?;
-        // a failed JVM says nothing about the module, so the next run must try again
-        if run.verdict != SanyVerdict::Error {
+        // a failed JVM, a timeout or a failed export may be transient and says nothing final
+        // about the module, so the next run must try again
+        let settled = matches!(run.verdict, SanyVerdict::Accept | SanyVerdict::Reject)
+            && !matches!(run.xml, Some(Err(_)));
+        if settled {
             fs::write(&cached, serde_json::to_string(&run)?)?;
         }
         Ok(run)
@@ -670,7 +690,7 @@ fn compare(
         "agree"
     } else if known
         .get(rel)
-        .is_some_and(|k| k.matches(sany.verdict, rust.verdict(), structure))
+        .is_some_and(|k| k.matches(sany.verdict, rust.verdict(), structure, &detail))
     {
         "known"
     } else {
@@ -807,7 +827,7 @@ fn summarize(
 #[cfg(test)]
 mod tests {
     use std::fs::{self, File};
-    use std::time::{Duration, SystemTime};
+    use std::time::Duration;
 
     use tempfile::tempdir;
 
@@ -817,7 +837,7 @@ mod tests {
 
     fn known_table() -> BTreeMap<String, Known> {
         parse_known(&format!(
-            "{KNOWN_HEADER}\n{FILE}\taccept\taccept\toracle-error\tXMLExporter cannot write U+000C\n"
+            "{KNOWN_HEADER}\n{FILE}\taccept\taccept\toracle-error\tcharacter 0xc\tXMLExporter cannot write U+000C\n"
         ))
         .unwrap()
     }
@@ -839,14 +859,22 @@ mod tests {
                 sany: SanyVerdict::Accept,
                 rust: RustVerdict::Accept,
                 structure: Structure::OracleError,
+                detail: "character 0xc".to_owned(),
                 reason: "XMLExporter cannot write U+000C".to_owned(),
             })
         );
-        // the old two-column format, an unknown label and a listed SANY error are all refused
-        assert!(parse_known(&format!("file\treason\n{FILE}\twhy\n")).is_err());
-        assert!(parse_known(&format!("{KNOWN_HEADER}\n{FILE}\twhy\n")).is_err());
-        assert!(parse_known(&format!("{KNOWN_HEADER}\n{FILE}\taccept\tok\t-\twhy\n")).is_err());
-        assert!(parse_known(&format!("{KNOWN_HEADER}\n{FILE}\terror\treject\t-\twhy\n")).is_err());
+        // the old formats, an unknown label, a listed SANY error and an empty detail are refused
+        let refused = [
+            format!("file\treason\n{FILE}\twhy\n"),
+            format!("{KNOWN_HEADER}\n{FILE}\twhy\n"),
+            format!("{KNOWN_HEADER}\n{FILE}\taccept\taccept\t-\twhy\n"),
+            format!("{KNOWN_HEADER}\n{FILE}\taccept\tok\t-\tx\twhy\n"),
+            format!("{KNOWN_HEADER}\n{FILE}\terror\treject\t-\tx\twhy\n"),
+            format!("{KNOWN_HEADER}\n{FILE}\taccept\taccept\t-\t\twhy\n"),
+        ];
+        for text in &refused {
+            assert!(parse_known(text).is_err(), "{text}");
+        }
     }
 
     #[test]
@@ -892,6 +920,25 @@ mod tests {
             ("accept", "reject", "-", "disagree")
         );
         assert!(other.is_failure());
+
+        // an export failure other than the listed one is not covered either
+        let unlisted_export = SanyRun {
+            xml: Some(Err("Invalid character 0x1".to_owned())),
+            ..accepted_without_xml()
+        };
+        let export = compare(
+            FILE,
+            &unlisted_export,
+            &RustRun::Accept(Vec::new()),
+            &known,
+            out.path(),
+        )
+        .unwrap();
+        assert_eq!(
+            (export.structure.as_str(), export.verdict.as_str()),
+            ("oracle-error", "disagree")
+        );
+        assert!(export.is_failure());
     }
 
     #[test]
@@ -966,13 +1013,17 @@ mod tests {
         assert_eq!(library_stamp(&library).unwrap(), first);
         let first_key = key(first.clone());
 
-        // same size, so only the mtime tells the edit apart
+        // same size and the original mtime restored, so only the contents tell the edit apart
+        let mtime = fs::metadata(lib.join("Lib.tla"))
+            .unwrap()
+            .modified()
+            .unwrap();
         fs::write(lib.join("Lib.tla"), "---- MODULE Lib ----\nX == 2\n====\n").unwrap();
         File::options()
             .write(true)
             .open(lib.join("Lib.tla"))
             .unwrap()
-            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000))
+            .set_modified(mtime)
             .unwrap();
         let edited = library_stamp(&library).unwrap();
         assert_ne!(edited, first);
