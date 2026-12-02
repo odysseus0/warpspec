@@ -371,10 +371,10 @@ fn instance_definitions_follow_sany_hash_table_order() {
         "TLCSet",
         "PrintT",
     ]
-    .map(|name| format!("UserDefinedOpKind:T!{name}"))
+    .map(|name| format!("UserDefinedOpKind:T!{name}@2:12"))
     .join(" ");
     assert!(
-        let_in.contains(&format!("(opDefs {order} ModuleInstanceKind:T)")),
+        let_in.contains(&format!("(opDefs {order} ModuleInstanceKind:T@2:12)")),
         "{let_in}"
     );
 }
@@ -386,27 +386,62 @@ fn selectors_resolve_to_sany_subexpressions() {
     let checked = check("Selectors");
     let dump = checked.dump().expect("accepted");
     let has = |line: &str| dump.iter().any(|l| l == line);
-    let applies = |name: &str, args: &str| {
+    // references to root-module entries carry the entry's position, so each LAMBDA is the
+    // one SANY builds at the selection on the definition's line
+    let applies = |name: &str, line: u32, args: &str| {
         has(&format!(
-            "(UserDefinedOpKind level=\"0\" uniquename=\"{name}\" arity=\"0\" (originalOperator UserDefinedOpKind:{name}) (originallyDefinedInModule ModuleNode:Selectors) (body (OpApplNode level=\"0\" (operator UserDefinedOpKind:LAMBDA) (operands {args}))) (params))"
+            "(UserDefinedOpKind level=\"0\" uniquename=\"{name}\" arity=\"0\" (originalOperator UserDefinedOpKind:{name}@{line}:1) (originallyDefinedInModule ModuleNode:Selectors@1:1) (body (OpApplNode level=\"0\" (operator UserDefinedOpKind:LAMBDA@{line}:6) (operands {args}))) (params))"
         ))
     };
     // `F(2)!2!(3)`: the second conjunct instantiated with x = 2 and y = 3
     assert!(applies(
         "I",
+        7,
         "(NumeralNode level=\"0\" IntValue=\"2\") (NumeralNode level=\"0\" IntValue=\"3\")"
     ));
     assert!(has(
-        "(UserDefinedOpKind level=\"0\" uniquename=\"LAMBDA\" arity=\"2\" (originalOperator UserDefinedOpKind:LAMBDA) (originallyDefinedInModule ModuleNode:Selectors) (body (LabelNode level=\"0\" uniquename=\"inner\" arity=\"1\" (body (OpApplNode level=\"0\" (operator UserDefinedOpKind:<) (operands (OpApplNode level=\"0\" (operator FormalParamNode:y) (operands)) (OpApplNode level=\"0\" (operator FormalParamNode:x) (operands))))) (params FormalParamNode:y))) (params (leibnizparam FormalParamNode:x (leibniz)) (leibnizparam FormalParamNode:y (leibniz))))"
+        "(UserDefinedOpKind level=\"0\" uniquename=\"LAMBDA\" arity=\"2\" (originalOperator UserDefinedOpKind:LAMBDA@7:6) (originallyDefinedInModule ModuleNode:Selectors@1:1) (body (LabelNode level=\"0\" uniquename=\"inner\" arity=\"1\" (body (OpApplNode level=\"0\" (operator UserDefinedOpKind:<) (operands (OpApplNode level=\"0\" (operator FormalParamNode:y@4:15) (operands)) (OpApplNode level=\"0\" (operator FormalParamNode:x@3:3) (operands))))) (params FormalParamNode:y@4:15))) (params (leibnizparam FormalParamNode:x@3:3 (leibniz)) (leibnizparam FormalParamNode:y@4:15 (leibniz))))"
     ));
     // `F(3)!2!(4)!<<`: the first operand of `y < x`
     assert!(applies(
         "T",
+        13,
         "(NumeralNode level=\"0\" IntValue=\"3\") (NumeralNode level=\"0\" IntValue=\"4\")"
     ));
     assert!(has(
-        "(UserDefinedOpKind level=\"0\" uniquename=\"LAMBDA\" arity=\"2\" (originalOperator UserDefinedOpKind:LAMBDA) (originallyDefinedInModule ModuleNode:Selectors) (body (OpApplNode level=\"0\" (operator FormalParamNode:y) (operands))) (params (leibnizparam FormalParamNode:x (leibniz)) (leibnizparam FormalParamNode:y (leibniz))))"
+        "(UserDefinedOpKind level=\"0\" uniquename=\"LAMBDA\" arity=\"2\" (originalOperator UserDefinedOpKind:LAMBDA@13:6) (originallyDefinedInModule ModuleNode:Selectors@1:1) (body (OpApplNode level=\"0\" (operator FormalParamNode:y@4:15) (operands))) (params (leibnizparam FormalParamNode:x@3:3 (leibniz)) (leibnizparam FormalParamNode:y@4:15 (leibniz))))"
     ));
+}
+
+#[test]
+fn dump_keeps_binding_identity_and_string_spaces() {
+    // the parity dump must tell apart same-named parameters of two definitions and strings
+    // that differ only in spaces; SANY's XMLExporter output renders to these same lines
+    let checked = check("SameNames");
+    let dump = checked.dump().expect("accepted");
+    let body = |name: &str, line: u32, body: &str, params: &str| {
+        format!(
+            "(UserDefinedOpKind level=\"0\" uniquename=\"{name}\" arity=\"{arity}\" (originalOperator UserDefinedOpKind:{name}@{line}:1) (originallyDefinedInModule ModuleNode:SameNames@1:1) (body {body}) (params{params}))",
+            arity = usize::from(!params.is_empty()),
+        )
+    };
+    let param = |line: u32| {
+        (
+            format!("(OpApplNode level=\"0\" (operator FormalParamNode:x@{line}:3) (operands))"),
+            format!(" (leibnizparam FormalParamNode:x@{line}:3 (leibniz))"),
+        )
+    };
+    let (a_body, a_params) = param(2);
+    let (b_body, b_params) = param(3);
+    let expected = [
+        body("A", 2, &a_body, &a_params),
+        body("B", 3, &b_body, &b_params),
+        body("E", 4, "(StringNode level=\"0\" (StringValue))", ""),
+        body("S", 5, "(StringNode level=\"0\" StringValue=\" \")", ""),
+    ];
+    for line in &expected {
+        assert!(dump.contains(line), "missing {line}\nin {dump:#?}");
+    }
 }
 
 #[test]

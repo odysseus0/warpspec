@@ -27,13 +27,20 @@ pub fn render(xml: &str) -> Result<Vec<String>> {
             Some((uid, element))
         })
         .collect();
-    let targets: HashMap<&str, (&str, &str)> = entries
+    let targets: HashMap<&str, String> = entries
         .iter()
         .map(|&(uid, element)| {
+            let tag = element.tag_name().name();
             let name = child(element, "uniquename")
                 .and_then(|n| n.text())
-                .map_or("_", str::trim);
-            (uid, (element.tag_name().name(), name))
+                .unwrap_or("_");
+            let target = match begin(element) {
+                Some((line, col)) if filename(element) == Some(root) => {
+                    format!("{tag}:{name}@{line}:{col}")
+                }
+                _ => format!("{tag}:{name}"),
+            };
+            (uid, target)
         })
         .collect();
 
@@ -58,9 +65,21 @@ fn filename<'a>(element: Node<'a, '_>) -> Option<&'a str> {
         .map(str::trim)
 }
 
+/// The begin line and column of an element's `location`
+fn begin<'a>(element: Node<'a, '_>) -> Option<(&'a str, &'a str)> {
+    let loc = child(element, "location")?;
+    let begin = |axis| {
+        child(loc, axis)
+            .and_then(|n| child(n, "begin"))
+            .and_then(|n| n.text())
+            .map(str::trim)
+    };
+    Some((begin("line")?, begin("column")?))
+}
+
 struct Renderer<'a> {
-    /// UID to the tag and unique name of the entry it names
-    targets: HashMap<&'a str, (&'a str, &'a str)>,
+    /// UID to the rendered reference of the entry it names
+    targets: HashMap<&'a str, String>,
 }
 
 impl Renderer<'_> {
@@ -78,13 +97,14 @@ impl Renderer<'_> {
         {
             let id = uid.text().unwrap_or("").trim();
             return match self.targets.get(id) {
-                Some((target, name)) => format!("{target}:{name}"),
+                Some(target) => target.clone(),
                 None => format!("{tag}:?{id}"),
             };
         }
 
         if kids.is_empty() {
-            let text = node.text().unwrap_or("").trim();
+            // not trimmed: a string value's spaces are part of it
+            let text = node.text().unwrap_or("");
             if text.is_empty() {
                 return format!("({tag})");
             }
@@ -147,7 +167,7 @@ mod tests {
                 <operator><OpDeclNodeRef><UID>2</UID></OpDeclNodeRef></operator>
                 <operands/>
               </OpApplNode>
-              <StringNode><level>0</level><StringValue>a "q"</StringValue></StringNode>
+              <StringNode><level>0</level><StringValue> a "q"</StringValue></StringNode>
             </operands>
           </OpApplNode>
         </body>
@@ -167,8 +187,8 @@ mod tests {
                 concat!(
                     r#"(UserDefinedOpKind level="1" uniquename="Init" arity="0" "#,
                     r#"(body (OpApplNode level="1" (operator BuiltInKind:=) "#,
-                    r#"(operands (OpApplNode level="1" (operator OpDeclNode:x) (operands)) "#,
-                    r#"(StringNode level="0" StringValue="a \"q\"")))) (params))"#
+                    r#"(operands (OpApplNode level="1" (operator OpDeclNode:x@2:10) (operands)) "#,
+                    r#"(StringNode level="0" StringValue=" a \"q\"")))) (params))"#
                 )
                 .to_owned(),
             ]

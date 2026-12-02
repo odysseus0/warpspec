@@ -9,12 +9,16 @@
 //! - `location` elements are dropped
 //! - a reference element (a tag ending in `Ref` holding one `UID`) renders as
 //!   `TargetTag:name`, where `TargetTag` is the tag of the entry the UID names and `name` is
-//!   that entry's `uniquename` text, or `_` when it has none
+//!   that entry's `uniquename` text, or `_` when it has none; when the entry is itself
+//!   selected, `@line:column` follows with the begin line and column of its `location`, so
+//!   references to two same-named symbols of the root module (formal parameters, bound
+//!   variables, LET definitions) stay distinct
 //! - an element with child elements renders as `(tag child child ...)`, children separated by
 //!   one space, except that the children of a `ModuleNode` and of a `substs` element are
 //!   sorted, since SANY lists a module's symbols and an instance's substitutions in hash order
-//! - an element without child elements renders as `tag="text"` with the trimmed text as a
-//!   JSON string (escaping `"`, `\` and control characters), or as `(tag)` when it has no text
+//! - an element without child elements renders as `tag="text"` with its exact text as a
+//!   JSON string (escaping `"`, `\` and control characters), or as `(tag)` when it has no text;
+//!   the text is not trimmed, since a string value's spaces are part of it
 //! - `pre-comments` elements are dropped
 //!
 //! The module's dump is the sorted list of its entries' lines, a multiset: lines repeat when
@@ -81,9 +85,8 @@ fn entry_tag(node: &Node) -> Option<&'static str> {
     })
 }
 
-/// `tag="text"`, or `(tag)` for empty text, with the text trimmed as an XML reader sees it
+/// `tag="text"`, or `(tag)` for empty text
 fn leaf(tag: &str, text: &str) -> String {
-    let text = text.trim();
     if text.is_empty() {
         format!("({tag})")
     } else {
@@ -128,16 +131,15 @@ impl Walk<'_> {
     fn reference(&mut self, id: NodeId) -> String {
         let node = &self.graph[id];
         let tag = entry_tag(node).expect("a reference to an entry node");
-        if self.seen.insert(id)
-            && node
-                .loc
-                .as_ref()
-                .is_some_and(|loc| &*loc.module == self.root)
-        {
+        let name = node.name().map_or("_", |name| name.as_ref());
+        let Some(loc) = node.loc.as_ref().filter(|loc| &*loc.module == self.root) else {
+            return format!("{tag}:{name}");
+        };
+        if self.seen.insert(id) {
             self.queue.push_back(id);
         }
-        let name = node.name().map_or("_", |name| name.as_ref());
-        format!("{tag}:{name}")
+        let (line, col) = (loc.range.begin_line, loc.range.begin_col);
+        format!("{tag}:{name}@{line}:{col}")
     }
 
     /// SANY's `export`: a reference for an entry node, else the node's element
