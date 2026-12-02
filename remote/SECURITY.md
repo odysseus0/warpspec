@@ -80,8 +80,8 @@ What `remote/` does now:
   or `std`. The generator writes those names with `{:?}`, so each is one Rust string literal with
   its quotes and backslashes escaped, and the scan reads a literal the way rustc does.
   Generated models use none of the refused constructs outside comments: every committed model in
-  `model/gen/` passes (`tests/test_pipeline.py`), as do all 238 models master's generator
-  produces from the `.cfg` files under `specs/` and the Examples corpus (68 of them carry
+  `model/gen/` passes (`tests/test_pipeline.py`), as do all 239 models master's generator
+  produces from the `.cfg` files under `specs/` and the Examples corpus (67 of them carry
   PROPERTY checks and are refused as unsupported unless the request sets `skip_liveness`). The
   PoC above, run through the real generator, is refused before any compiler starts.
 - The functions that touch user input (`build_model`, `run_l40s`, `run_h100`) have no secret, no
