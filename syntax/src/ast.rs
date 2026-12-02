@@ -4,10 +4,11 @@ use std::rc::Rc;
 
 use crate::diag::Range;
 
-/// A name as written, with where it is
+/// A name with where it is
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ident {
-    /// The name; operator symbols are kept as written, such as `\cup` or `(+)`
+    /// The name as written, except that an operator symbol holds its canonical spelling
+    /// after SANY's synonyms, such as `\union` for `\cup` and `∪`
     pub name: Rc<str>,
     /// Where it is
     pub range: Range,
@@ -22,6 +23,9 @@ pub struct Module {
     pub extends: Vec<Ident>,
     /// The body, in order
     pub units: Vec<Unit>,
+    /// The modules named by every INSTANCE in the body outside inner modules, including
+    /// those in LET and proofs, in order; SANY loads the ones that are not inner modules
+    pub instantiated: Vec<Ident>,
     /// From the opening dashes through the closing `====`
     pub range: Range,
 }

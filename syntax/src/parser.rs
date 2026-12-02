@@ -42,6 +42,7 @@ pub fn parse(src: &str) -> PResult<Module> {
         cut: lexed.error.is_some(),
         reached_cut: Cell::new(false),
         deferred: None,
+        instantiated: Vec::new(),
         toks: lexed.tokens,
         pos: 0,
         junctions: Vec::new(),
@@ -88,6 +89,8 @@ pub(crate) struct Parser<'a> {
     toks: Vec<Token>,
     /// Whether the last token stands in for a lexical error
     cut: bool,
+    /// For each module being parsed, innermost last, the modules its INSTANCEs name
+    instantiated: Vec<Vec<Ident>>,
     /// Whether the parser has looked at the last token while `cut`, at which point SANY's
     /// lexer would have reported the error
     reached_cut: Cell<bool>,
@@ -408,12 +411,15 @@ impl<'a> Parser<'a> {
                 extends.push(self.name_or_field_keyword()?);
             }
         }
+        self.instantiated.push(Vec::new());
         let units = self.body()?;
         let end = self.expect(Tk::EndModule, "==== or more module body")?;
+        let instantiated = self.instantiated.pop().expect("pushed above");
         Ok(Module {
             name,
             extends,
             units,
+            instantiated,
             range: span(begin.range(), end.range()),
         })
     }
@@ -786,6 +792,9 @@ impl<'a> Parser<'a> {
                 end = subst.range;
                 substs.push(subst);
             }
+        }
+        if let Some(names) = self.instantiated.last_mut() {
+            names.push(module.clone());
         }
         Ok(Instance {
             module,
