@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Order values as TLC does, so `CHOOSE` and the order sets are ranged over match TLC: tuples, sets, records and functions by size first, a record's field names before its values, a function's domain before its values, tuples, records and functions against each other as functions, finite sets described as function sets, products, record sets or `SUBSET` by their members as listed sets are (refusing a model that compares two such sets of one size it cannot both list, or one set in two forms), and an untyped model value before any other value. A function on a nonempty set of strings now equals the record with those fields (`[a |-> 0] = [i \in {"a"} |-> 0]`). Before, `CHOOSE E \in SUBSET {1, 2} : 2 \in E` gave `{1, 2}` instead of `{2}`, which could fail an invariant TLC passes
 - Fix spec strings that spell a trace-template placeholder (`@UNIVS@`, `@ARMS@`, `@BUILD@`) being expanded inside a generated string literal, which broke the build or could splice spec text into code; all spec-derived text in generated Rust now goes through one escaping module
 - `--int-bits` accepts only 1 to 32 (TLC's integers are 32-bit) in both `warpspec` (which took up to 63) and `tla-gpu-gen` (which had no limit, so 64 or more wrapped the integer bounds computed from it)
 - Add `warpspec check --frontier N` to size the GPU frontier buffers (states per buffer, `2^24` by default; it also sizes the candidate buffer under `--compact`). A full frontier or candidate buffer now stops as a capacity error with a hint to raise it
