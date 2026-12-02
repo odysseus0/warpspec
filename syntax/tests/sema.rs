@@ -432,3 +432,31 @@ fn level_errors_come_from_level_checking() {
     let phases: Vec<Phase> = checked.errors().iter().map(|e| e.phase).collect();
     assert_eq!(phases, [Phase::Level], "{:?}", checked.errors());
 }
+
+#[test]
+fn modules_after_the_root_come_from_the_root_file() {
+    // SANY copies a module it finds in no file out of the root file, from an exact
+    // `---- MODULE Name ----` line to the next `====` line, as TLC's trace files need
+    let checked = check("Monolith");
+    assert!(checked.accepted(), "{:?}", checked.errors());
+    let dump = checked.dump().expect("an accepted spec has a dump");
+    assert!(
+        dump.iter().any(|entry| entry.contains("I!Twice")),
+        "{dump:#?}"
+    );
+
+    // trailing text after the dashes keeps the line from matching, so SANY finds nothing
+    let checked = check("MonolithHeader");
+    let errors: Vec<(Phase, &str)> = checked
+        .errors()
+        .iter()
+        .map(|e| (e.phase, e.message.as_str()))
+        .collect();
+    assert_eq!(
+        errors,
+        [(
+            Phase::Load,
+            "cannot find source file for module Hidden imported in module MonolithHeader"
+        )]
+    );
+}

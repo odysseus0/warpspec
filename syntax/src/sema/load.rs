@@ -3,7 +3,9 @@
 //! A root file names other modules in EXTENDS and INSTANCE. A name that an inner module of the
 //! same file answers needs no file; any other name is looked up as `Name.tla` in the root
 //! file's directory, then in each library directory, then among the standard modules built
-//! into this crate. The files come back dependencies first, the order SANY analyzes them in
+//! into this crate. Failing those, SANY's `MonolithSpecExtractor` copies the module out of the
+//! root file itself, which is how TLC's trace-explorer files carry several modules after the
+//! root one. The files come back dependencies first, the order SANY analyzes them in
 
 use std::collections::HashMap;
 use std::fs;
@@ -70,14 +72,6 @@ pub fn load(path: &Path, library: &Library) -> Result<Vec<SourceFile>, Vec<Diagn
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
     let root_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    let mut loader = Loader {
-        dirs: std::iter::once(root_dir)
-            .chain(library.dirs().iter().cloned())
-            .collect(),
-        state: HashMap::new(),
-        order: Vec::new(),
-        errors: Vec::new(),
-    };
     let src = match fs::read_to_string(path) {
         Ok(src) => src,
         Err(err) => {
@@ -88,6 +82,15 @@ pub fn load(path: &Path, library: &Library) -> Result<Vec<SourceFile>, Vec<Diagn
                 format!("cannot read {}: {err}", path.display()),
             )]);
         }
+    };
+    let mut loader = Loader {
+        root_src: src.clone(),
+        dirs: std::iter::once(root_dir)
+            .chain(library.dirs().iter().cloned())
+            .collect(),
+        state: HashMap::new(),
+        order: Vec::new(),
+        errors: Vec::new(),
     };
     loader.visit_source(&stem, &src, false);
     if loader.errors.is_empty() {
@@ -104,6 +107,7 @@ enum Visit {
 }
 
 struct Loader {
+    root_src: String,
     dirs: Vec<PathBuf>,
     state: HashMap<Rc<str>, Visit>,
     order: Vec<SourceFile>,
@@ -146,6 +150,7 @@ impl Loader {
             .iter()
             .find(|(standard, _)| *standard == name)
             .map(|(_, src)| ((*src).to_owned(), true))
+            .or_else(|| extract_module(&self.root_src, name).map(|src| (src, false)))
     }
 
     fn visit_source(&mut self, name: &str, src: &str, standard: bool) {
@@ -189,6 +194,68 @@ impl Loader {
             standard,
         });
     }
+}
+
+/// Copies module `name` out of `root` as SANY's `MonolithSpecExtractor.module` does: from the
+/// first line that is exactly a `---- MODULE name ----` header through the next line that
+/// starts with `====`, or to the end of the text when none does
+fn extract_module(root: &str, name: &str) -> Option<String> {
+    let mut lines = java_lines(root);
+    let header = lines.find(|line| is_module_header(line, name))?;
+    let mut out = format!("{header}\n");
+    for line in lines {
+        out.push_str(line);
+        out.push('\n');
+        if line.starts_with("====") {
+            break;
+        }
+    }
+    Some(out)
+}
+
+/// Splits text into lines the way Java's `BufferedReader.readLine` does, at `\n`, `\r` or
+/// `\r\n`
+fn java_lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let end = rest.find(['\n', '\r']).unwrap_or(rest.len());
+        let line = &rest[..end];
+        let skip = if rest[end..].starts_with("\r\n") {
+            2
+        } else {
+            usize::from(end < rest.len())
+        };
+        rest = &rest[end + skip..];
+        Some(line)
+    })
+}
+
+/// Whether `line` matches the whole of Java's `-----*\s*MODULE\s+name\s*----*`
+fn is_module_header(line: &str, name: &str) -> bool {
+    // java's `\s` is ASCII space, tab, newline, vertical tab, form feed or carriage return
+    let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\u{b}' | '\u{c}' | '\r');
+    let after_dashes = line.trim_start_matches('-');
+    if line.len() - after_dashes.len() < 4 {
+        return false;
+    }
+    let Some(after_keyword) = after_dashes
+        .trim_start_matches(space)
+        .strip_prefix("MODULE")
+    else {
+        return false;
+    };
+    let after_space = after_keyword.trim_start_matches(space);
+    if after_space.len() == after_keyword.len() {
+        return false;
+    }
+    let Some(tail) = after_space.strip_prefix(name) else {
+        return false;
+    };
+    let dashes = tail.trim_start_matches(space);
+    dashes.len() >= 3 && dashes.chars().all(|c| c == '-')
 }
 
 /// Collects the names `module` and its inner modules need from other files, given the names
