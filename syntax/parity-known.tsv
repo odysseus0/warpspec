@@ -1,0 +1,4 @@
+file	reason
+third_party/CommunityModules/tests/AllTests.tla	SANY accepts it, but its XMLExporter cannot write a string holding U+000C in XML 1.0, so there is no structure to compare
+third_party/CommunityModules/tests/AllTestsUnix.tla	SANY accepts it, but its XMLExporter cannot write a string holding U+000C in XML 1.0, so there is no structure to compare
+third_party/CommunityModules/tests/SequencesExtTests.tla	SANY accepts it, but its XMLExporter cannot write a string holding U+000C in XML 1.0, so there is no structure to compare
