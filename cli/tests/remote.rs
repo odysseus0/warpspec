@@ -418,6 +418,8 @@ fn refuses_bad_addresses_options_and_local_only_flags_before_sending() {
     for flag in [
         &["--cpu"][..],
         &["--threads", "4"],
+        // protocol version 1 sends no frontier size
+        &["--frontier", "2^20"],
         &["--build-only"],
         &["--lib", "."],
     ] {

@@ -128,7 +128,7 @@ struct RemoteFlags {
     /// counterexample trace; sends the spec, its cfg and the modules beside it
     #[arg(
         long,
-        conflicts_with_all = ["cpu", "gpu", "threads", "libs", "trace_limit", "cache_dir", "no_cache", "build_only"]
+        conflicts_with_all = ["cpu", "gpu", "threads", "frontier", "libs", "trace_limit", "cache_dir", "no_cache", "build_only"]
     )]
     remote: bool,
     /// The service's address [default: $WARPSPEC_REMOTE_URL]; the key comes from

@@ -21,7 +21,7 @@ warpspec CLI ── HTTPS ──▶ Cloudflare Worker ──▶ Modal web app �
 | Directory | What it is |
 |---|---|
 | `PROTOCOL.md` | The JSON wire protocol all three parts speak |
-| `SECURITY.md` | The untrusted-input review of `gen/` and the service's controls. Read it before opening the endpoint to the public; finding 1 still needs a fix in `gen/` |
+| `SECURITY.md` | The untrusted-input review of `gen/` and the service's controls. Read it before opening the endpoint to the public; finding 1 is fixed in `gen/` (c7431ab) and the denylist stays as defense in depth |
 | `client/` | `warpspec-remote-client`, the Rust crate (a member of the root workspace) that bundles a spec and calls the gateway; `cli/src/remote.rs` uses it |
 | `worker/` | The Cloudflare Worker and its `RateLimiterDO` Durable Object (TypeScript, Effect) |
 | `modal/` | The Modal app (`app.py`) and its Modal-free core (`warpspec_remote/`) |
@@ -125,7 +125,7 @@ warpspec check --remote path/to/Spec.tla [Spec.cfg] [--gpu-tier l40s|h100] [--js
 `--remote-url URL` overrides `WARPSPEC_REMOTE_URL`; plain `http://` is accepted only for
 loopback, so a key never crosses the network in the clear. `--skip-liveness`, `--int-bits`,
 `--slots` and `--compact` pass through within the protocol's bounds (`PROTOCOL.md`), and flags
-that only make sense locally (`--cpu`, `--gpu`, `--threads`, `--lib`, `--trace-limit`,
+that only make sense locally (`--cpu`, `--gpu`, `--threads`, `--frontier`, `--lib`, `--trace-limit`,
 `--cache-dir`, `--no-cache`, `--build-only`) are refused next to `--remote`.
 
 The report and exit codes are a local check's: 0 when it passes, 12 for a violated invariant,

@@ -14,17 +14,27 @@ lexer. Findings marked **confirmed** were reproduced with the generator under `u
 
 | # | Severity | Finding | Fixed in `gen/`? | Contained by `remote/`? |
 |---|---|---|---|---|
-| 1 | Critical | User text written unescaped into Rust comments, so a spec can inject code | No | Partly: denylist plus sandboxed containers |
+| 1 | Critical | User text written unescaped into Rust comments, so a spec can inject code | Yes: `gen/src/text.rs` (c7431ab) | Yes: denylist plus sandboxed containers, kept as defense in depth |
 | 2 | High | Deep nesting overflows the generator's stack | No | Yes: separate process, reported as `unsupported` |
 | 3 | High | Constant ranges and products are materialized without a bound | No | Yes: 4 GiB address-space limit and 30 s timeout |
 | 4 | Medium | Module files are read through symlinks, and errors print absolute paths and file text | No | Yes: flat names, fresh directory, path scrubbing |
 | 5 | Medium | The 16 MiB output cap is checked only after the whole file is built | No | Yes: 1 MB model cap, file-size limit, build timeouts |
-| 6 | Low | Limits are enforced by aborting, and large `--int-bits` values wrap silently | No | Yes: `int_bits` is limited to 2..=16 by the protocol |
+| 6 | Low | Limits are enforced by aborting, and large `--int-bits` values wrap silently | Partly: `--int-bits` is limited to 1..=32 (c7431ab); limits still abort | Yes: `int_bits` is limited to 2..=16 by the protocol |
 
-**Finding 1 must be fixed in `gen/` before the endpoint is public.** Everything else is contained
-by the remote pipeline but is worth fixing at the source.
+Finding 1 is fixed in `gen/` on master (c7431ab); the remote denylist stays as defense in depth.
+Everything else is contained by the remote pipeline but is worth fixing at the source.
 
-## 1. Code injection through slot labels and comments (critical, confirmed)
+## 1. Code injection through slot labels and comments (critical, confirmed; fixed in c7431ab)
+
+**Status:** fixed on master by c7431ab. Every comment, string literal and name the generator
+writes into Rust now goes through `gen/src/text.rs`, which escapes line breaks, quotes,
+backslashes and everything outside printable ASCII (so no text-direction control reaches rustc),
+and the trace module's template is filled in one pass, so a spec string that spells a
+placeholder such as `@UNIVS@` is no longer expanded inside a string literal. The regression
+fixture `specs/regress/HostileText` tries to break out of labels and strings, and
+`gen/tests/hostile_text.rs` compiles its generated model with rustc. The remote denylist and
+sandboxing below stay in place as defense in depth. The analysis that follows describes the
+generator as reviewed at `9742971`, before the fix.
 
 `gen/src/emit.rs:348` writes each slot's label into the file as `//! - {k}: {label}`, and
 `gen/src/emit.rs:417` writes it again as `// {label}` inside `enabled()`. Labels are built from
@@ -86,10 +96,11 @@ What `remote/` does now:
   `check_job` parses (`pipeline.compile_from_wire`, `pipeline.run_from_wire`), never as a pickle
   that would run code in `check_job` when it is read.
 
-The denylist is a stopgap. It can't recognize code that only corrupts the check's own process,
-so until `gen/` is fixed a result is only as trustworthy as the spec that produced it: injected
-code could report any verdict for its own check, though not for anyone else's.
-**Fix in `gen/`:** never write user-derived text into the file raw. Give `CV` a separate formatter
+The denylist was a stopgap before the fix in `gen/`, and is now defense in depth. It can't
+recognize code that only corrupts the check's own process, so a generator bug that let text
+through would make a result only as trustworthy as the spec that produced it: injected code could
+report any verdict for its own check, though not for anyone else's.
+**Fix in `gen/` (done in c7431ab, through `gen/src/text.rs`):** never write user-derived text into the file raw. Give `CV` a separate formatter
 for comments that escapes everything outside printable ASCII (`{:?}` on strings is enough), and
 pass every label, type description and note through one `comment_line()` helper that drops
 `\r`, `\n` and non-ASCII characters. A regression fixture with the PoC above should then generate
