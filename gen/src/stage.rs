@@ -119,6 +119,9 @@ pub struct Cx {
     /// How many checks were raised through `check`, and how many were pushed past it
     pub raised: usize,
     pub unlogged: usize,
+    /// How many `Kind::Truncated` checks were raised, so a guard can tell it read a value an
+    /// Append past a CONSTRAINT cap cut short
+    pub truncs: usize,
     /// The temp holding each conjunction of conds a check was guarded by
     pub guard_tmps: HashMap<String, String>,
     /// The temp already bound to each `type = expr` on this branch, so a repeat reuses it
@@ -903,6 +906,9 @@ impl<'a> Gen<'a> {
             }
         }
         cx.raised += 1;
+        if kind == Kind::Truncated {
+            cx.truncs += 1;
+        }
     }
 
     /// Records that `ok` must hold when `guard` does, merged into the check of the same
@@ -6730,9 +6736,10 @@ impl<'a> Gen<'a> {
                 g = self.and(cx, g, V::B(c.clone()))?;
             }
             // evaluating the branch may fail where TLC's would; the successor itself is never
-            // built, so its CONSTRAINT and encoding are no concern
+            // built, so its CONSTRAINT and encoding are no concern, but an Append cut short at
+            // a CONSTRAINT cap leaves the guards above a value TLC never sees
             for (ok, k) in &b.checks {
-                if !k.prunes() {
+                if *k != Kind::Constrained {
                     let ng = self.not(cx, g.clone())?;
                     let c = format!("({}) || ({ok})", bv(&ng)?);
                     self.push_check(cx, c, Kind::Overflow);
