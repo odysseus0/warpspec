@@ -216,18 +216,23 @@ impl Spec {
     /// root module's directory or a library directory, a standard module, or failing those
     /// the module copied out of the root file
     fn find_unit(&mut self, name: &str, importer: ModId) -> Result<usize, Diagnostic> {
-        let found = self
+        // SANY takes the first path that exists, so one it then cannot read (a directory, say)
+        // is a missing module rather than a reason to try the standard modules
+        let local = self
             .dirs
             .iter()
-            .find_map(|dir| read_source(&dir.join(format!("{name}.tla"))))
-            .map(|src| (Cow::Owned(src), false))
-            .or_else(|| {
-                STANDARD_MODULES
-                    .iter()
-                    .find(|(standard, _)| *standard == name)
-                    .map(|&(_, src)| (Cow::Borrowed(src), true))
-            })
-            .or_else(|| extract_module(&self.root_src, name).map(|src| (Cow::Owned(src), false)));
+            .map(|dir| dir.join(format!("{name}.tla")))
+            .find(|path| path.exists());
+        let found = match local {
+            Some(path) => read_source(&path).map(|src| (Cow::Owned(src), false)),
+            None => STANDARD_MODULES
+                .iter()
+                .find(|(standard, _)| *standard == name)
+                .map(|&(_, src)| (Cow::Borrowed(src), true))
+                .or_else(|| {
+                    extract_module(&self.root_src, name).map(|src| (Cow::Owned(src), false))
+                }),
+        };
         let importer_name = self.mods[importer].name.clone();
         let Some((src, standard)) = found else {
             return Err(Diagnostic::new(

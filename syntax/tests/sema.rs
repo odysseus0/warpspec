@@ -6,6 +6,7 @@
 //! sizes are the entry counts of SANY's XMLExporter output for the root module, which the
 //! dump renders entry for entry
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use warpspec_syntax::{Checked, Library, Phase, check_file};
@@ -442,6 +443,34 @@ fn dump_keeps_binding_identity_and_string_spaces() {
     for line in &expected {
         assert!(dump.contains(line), "missing {line}\nin {dump:#?}");
     }
+}
+
+#[test]
+fn unreadable_local_module_is_missing_not_standard() {
+    // SANY takes the first `Naturals.tla` that exists; when it is a directory, the module is
+    // missing, and the embedded standard `Naturals` is never tried
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sema-unreadable-local");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("Naturals.tla")).unwrap();
+    let root = dir.join("M.tla");
+    std::fs::write(
+        &root,
+        "---- MODULE M ----\nEXTENDS Naturals\nX == Nat\n====\n",
+    )
+    .unwrap();
+    let checked = check_file(&root, &Library::new(Vec::new()));
+    let errors: Vec<(Phase, &str)> = checked
+        .errors()
+        .iter()
+        .map(|e| (e.phase, e.message.as_str()))
+        .collect();
+    assert_eq!(
+        errors,
+        [(
+            Phase::Load,
+            "cannot find source file for module Naturals imported in module M"
+        )]
+    );
 }
 
 #[test]
