@@ -78,11 +78,22 @@ pub const FAMILY_LEVELS: usize = 4;
 pub enum Kind {
     /// outside a CONSTRAINT bound: generated, not explored
     Constrained,
+    /// outside a CONSTRAINT bound like `Constrained`, where the value staged for the successor
+    /// no longer holds it (an Append past the cap its word holds), so nothing TLC still
+    /// evaluates on a pruned successor, such as an invariant, can be evaluated on it
+    Truncated,
     /// outside the encoding: the run must stop with an error
     Overflow,
     /// an error TLC raises while building the successor, such as a failed Assert: the run
     /// stops even if a CONSTRAINT or ACTION_CONSTRAINT would prune the successor
     Error,
+}
+
+impl Kind {
+    /// Whether a failed check of this kind prunes the successor rather than stopping the run
+    pub fn prunes(self) -> bool {
+        matches!(self, Kind::Constrained | Kind::Truncated)
+    }
 }
 
 /// One evaluation context: a block of statements, plus, in an action, the branch so far
@@ -3011,13 +3022,14 @@ impl<'a> Gen<'a> {
         }
         // no room for another slot: past a CONSTRAINT cap the successor is pruned, which is
         // exact when the result is stored as is; a Tail that trims it back in the same action
-        // would lose a state, and only a wider word would keep it
+        // would lose a state, and only a wider word would keep it. The value staged here then
+        // drops the appended element, so it is truncated rather than merely constrained
         let len = self.t(cx, "u64", format!("{c} & {:#x}", mask(lw)));
         self.check(
             cx,
             format!("{len} < {cap}"),
             if *cap_c {
-                Kind::Constrained
+                Kind::Truncated
             } else {
                 Kind::Overflow
             },
@@ -6720,7 +6732,7 @@ impl<'a> Gen<'a> {
             // evaluating the branch may fail where TLC's would; the successor itself is never
             // built, so its CONSTRAINT and encoding are no concern
             for (ok, k) in &b.checks {
-                if *k != Kind::Constrained {
+                if !k.prunes() {
                     let ng = self.not(cx, g.clone())?;
                     let c = format!("({}) || ({ok})", bv(&ng)?);
                     self.push_check(cx, c, Kind::Overflow);
