@@ -2,7 +2,7 @@
 
 `syntax/` is `warpspec-syntax`, a TLA+ front end written in Rust that needs no Java at run time. It is a port of SANY, the parser and semantic analyzer in the [TLA+ tools](https://github.com/tlaplus/tlaplus) (rev `40a7882`, the `tla2tools.jar` v1.8.0 that the oracle scripts use). The goal is to accept and reject exactly the specs SANY does. The generator in `gen/` does not use it yet.
 
-The crate holds the lexer, the parser and the semantic graph generator; level checking (`sema/level.rs`) is the remaining part of SANY's semantic pass. `warpspec_syntax::parse(module, src)` returns the module's syntax tree (`warpspec_syntax::ast`) or the first error. Errors carry SANY's line and column, where a tab advances the column to the next multiple of 8. As in SANY, a lexical error counts only if the parser gets that far, so a syntax error earlier in the module is the one reported. Two constructs that SANY's parser accepts but its semantic pass rejects, a bare bracket such as `[TRUE]` and an operator as a fairness action, fail with the semantic phase, but only once the whole module has parsed, so a later syntax error still comes first.
+The crate holds the lexer, the parser and SANY's semantic pass: module loading, name resolution, arity and the other generator checks, and level checking. `warpspec_syntax::parse(module, src)` returns the module's syntax tree (`warpspec_syntax::ast`) or the first error. Errors carry SANY's line and column, where a tab advances the column to the next multiple of 8. As in SANY, a lexical error counts only if the parser gets that far, so a syntax error earlier in the module is the one reported. Two constructs that SANY's parser accepts but its semantic pass rejects, a bare bracket such as `[TRUE]` and an operator as a fairness action, fail with the semantic phase, but only once the whole module has parsed, so a later syntax error still comes first.
 
 ## What the parser follows
 
@@ -18,7 +18,11 @@ The parser is hand-written, but each rule follows a production of SANY's JavaCC 
 
 ## Semantic analysis
 
-`warpspec_syntax::check_file(path, library)` loads the root module and every module it extends or instantiates, then runs SANY's `Generator` over each file in dependency order (`sema/generate.rs` and `sema/generate/*.rs`). The generator builds the semantic graph of `sema/graph.rs`, one node per SANY semantic node, and reports SANY's semantic errors with SANY's locations and messages. Like SANY, it stops at the first module with errors, and it drops an error already reported at the same place.
+`warpspec_syntax::check_file(path, library)` runs SANY's whole front end on a root module and returns its verdict, every error and warning, and, for an accepted spec, a dump of the root module's semantic graph.
+
+- **Loading** (`sema/load.rs`). The root module and every module it extends or instantiates are parsed, dependencies first, the order SANY analyzes them in. A module name that an inner module answers needs no file. Any other name is looked up as `Name.tla` in the root module's directory, then in each library directory, then among the 21 standard modules built into the crate. Failing those, SANY copies the module out of the root file itself, from a line that is exactly `---- MODULE Name ----` through the next `====` line; TLC's trace-explorer files (`*_TTrace_*.tla`) keep their helper modules after the root module this way, and the loader does the same. A cycle, a missing module or a file whose module has another name is an error.
+- **Generation** (`sema/generate.rs` and `sema/generate/*.rs`). A port of SANY's `Generator` builds the semantic graph of `sema/graph.rs`, one node per SANY semantic node, and reports SANY's semantic errors with SANY's locations and messages. Like SANY, it stops at the first module with errors and drops an error already reported at the same place.
+- **Level checking** (`sema/level.rs` and `sema/level/*.rs`). A port of SANY's `levelCheck` methods computes every node's level (constant, state, action or temporal), each definition's Leibniz flags and the level constraints of its parameters, and reports SANY's level errors, such as `x''`, `[]` applied to an action, or a variable in an `ASSUME`. As in SANY, it runs on each module after generation while no error has been found.
 
 The port keeps the parts of SANY that decide orders and node identities, since the graph is compared with SANY's:
 
@@ -34,13 +38,19 @@ TLA_LIBRARY=third_party/CommunityModules/modules:tools/tlapm-lib \
   target/release/examples/check M.tla ...
 ```
 
-It prints `file`, `accept` or `reject` and the first error, one line per file. `CHECK_ALL=1` adds every error and `CHECK_DUMP=1` adds the graph dump that the parity harness compares with SANY's XMLExporter. Over the 711 modules of `results/syntax/sany-parity.tsv`, the verdicts agree with SANY on 695. Of the 16 that differ, 15 are modules SANY accepts that use a module written after the root module in the same file (`*_TTrace_*` files and `BufferedRandomAccessFile`); SANY reads those modules, but lexing stops at the root module's end, so the loader reports them missing. The last one is `x''`, which SANY rejects only in level checking.
+It prints `file`, `accept` or `reject` and the first error, one line per file. `CHECK_ALL=1` adds every error and `CHECK_DUMP=1` adds the graph dump that the parity harness compares with SANY's XMLExporter.
+
+## Parity with SANY
+
+`cargo xtask verify sany-parity` runs SANY (`tools/tla2tools.jar`, a dev-time oracle only) and `check_file` on every module under `corpus/examples`, `specs`, `third_party/CommunityModules`, `tools/tlapm-lib`, `syntax/stdlib` and `syntax/tests/fixtures`, with CommunityModules and the TLAPS library as the library path. It compares the two verdicts and, for a module both accept, the graph dump with SANY's XMLExporter output for the root module, normalized the same way (`syntax/src/dump.rs` documents the rules): a reference to another node becomes that node's kind and name, locations are dropped, and the lists SANY writes in hash order are sorted. It writes `results/syntax/sany-parity.tsv` (`file`, both verdicts, `agree`/`known`/`disagree`, the structural result and a one-line detail), a diff per structural mismatch under `target/sany-parity/`, and fails on any mismatch not listed in `syntax/parity-known.tsv`. SANY's results are cached under `target/sany-cache`, keyed by the jar, the library path and the modules in the file's directory, so a rerun starts a JVM only for modules whose inputs changed. Pass module paths to check only those, or `--only SUBSTRING` to filter the sweep.
+
+On the 810 modules of the sweep, SANY accepts 711 and rejects 99, and the Rust front end gives the same verdict on all 810. The graphs of 708 of the 711 accepted modules match SANY's export. The other 3, CommunityModules' `AllTests`, `AllTestsUnix` and `SequencesExtTests`, are listed as known: they hold a string with the character U+000C, which SANY's XMLExporter cannot write in XML 1.0, so there is no SANY structure to compare. Checking all 810 modules, each with every module it depends on, takes about 3 s of CPU time in a release build.
 
 ## Tests
 
 `cargo test -p warpspec-syntax` runs `syntax/tests/parse.rs`. It parses the 63 fixture modules under `syntax/tests/fixtures/parse` and checks that exactly the 22 that SANY's parser rejects fail to parse. It also checks a set of small modules against the verdict, phase and error position SANY gives for each. It also parses the 21 standard modules in `syntax/stdlib`, which are copies of those in `tla2tools.jar`. A few fixtures parse but fail SANY's semantic checks, such as `x''` or `-` with no `Integers` in scope.
 
-It also runs `syntax/tests/sema.rs`, which checks the fixtures under `syntax/tests/fixtures/sema` and the parse fixtures that fail semantic checks against SANY: every semantic error SANY reports for the rejected ones, with location and message, and for the accepted ones the size of the graph and selected entries of its dump. `PrecPrimePrime` (`x''`) passes the generator; SANY rejects it with a level error.
+It also runs `syntax/tests/sema.rs`, which checks the 45 fixtures under `syntax/tests/fixtures/sema` and the parse fixtures that fail semantic checks against SANY: every semantic error SANY reports for the rejected ones, with location and message, and for the accepted ones the size of the graph and selected entries of its dump. `PrecPrimePrime` (`x''`) passes the generator and fails level checking, as in SANY, and `Monolith` uses modules written after its root module in the same file.
 
 The level checker (`syntax/src/sema/level.rs`), a port of SANY's `levelCheck` methods, has unit tests that build small semantic graphs by hand and check the levels, Leibniz flags and level errors SANY gives for the same TLA+ text: a parameter used at action level, primed and `ENABLED` parameters, `[]` of an action, a variable in an `ASSUME`, a recursive operator with a primed argument, a definition shared across a recursive section, and an `INSTANCE` of a non-constant module.
 
@@ -51,4 +61,4 @@ cargo build --release -p warpspec-syntax --example parse
 target/release/examples/parse $(find -L corpus/examples specs third_party/CommunityModules tools/tlapm-lib -name '*.tla')
 ```
 
-On the 681 modules in `specs/`, the tlaplus/Examples checkout, CommunityModules and the TLAPS library, the parser fails on 3 Examples modules that SANY's parser also rejects (they mix `SUBSET` and `\` without parentheses) and takes about half a second.
+On the 681 modules in `specs/`, the tlaplus/Examples checkout, CommunityModules and the TLAPS library, the parser fails on 3 Examples modules that SANY's parser also rejects (they mix `SUBSET` and `\` without parentheses) and takes about 0.2 s.
