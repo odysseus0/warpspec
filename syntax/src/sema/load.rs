@@ -7,6 +7,8 @@
 //! root file itself, which is how TLC's trace-explorer files carry several modules after the
 //! root one. The files come back dependencies first, the order SANY analyzes them in
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -58,8 +60,8 @@ const STANDARD_MODULES: &[(&str, &str)] = &[
 pub struct SourceFile {
     /// The outermost module's name, which is also the file's stem
     pub name: Rc<str>,
-    /// The outermost module
-    pub module: ast::Module,
+    /// The outermost module, shared with other checks when it is a standard module
+    pub module: Rc<ast::Module>,
     /// Whether it is one of the standard modules built into this crate
     pub standard: bool,
 }
@@ -140,23 +142,28 @@ impl Loader {
         }
     }
 
-    fn find(&self, name: &str) -> Option<(String, bool)> {
+    fn find(&self, name: &str) -> Option<(Cow<'static, str>, bool)> {
         for dir in &self.dirs {
             if let Ok(src) = fs::read_to_string(dir.join(format!("{name}.tla"))) {
-                return Some((src, false));
+                return Some((Cow::Owned(src), false));
             }
         }
         STANDARD_MODULES
             .iter()
             .find(|(standard, _)| *standard == name)
-            .map(|(_, src)| ((*src).to_owned(), true))
-            .or_else(|| extract_module(&self.root_src, name).map(|src| (src, false)))
+            .map(|&(_, src)| (Cow::Borrowed(src), true))
+            .or_else(|| extract_module(&self.root_src, name).map(|src| (Cow::Owned(src), false)))
     }
 
     fn visit_source(&mut self, name: &str, src: &str, standard: bool) {
         let name: Rc<str> = Rc::from(name);
         self.state.insert(name.clone(), Visit::InProgress);
-        let module = match parser::parse(src) {
+        let parsed = if standard {
+            parse_standard(&name, src)
+        } else {
+            parser::parse(src).map(Rc::new)
+        };
+        let module = match parsed {
             Ok(module) => module,
             Err(err) => {
                 self.errors.push(Diagnostic::new(
@@ -194,6 +201,23 @@ impl Loader {
             standard,
         });
     }
+}
+
+thread_local! {
+    /// The parsed standard modules, which most specs extend, so that checking many specs
+    /// parses each once
+    static STANDARD_PARSED: RefCell<HashMap<Rc<str>, Rc<ast::Module>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Parses the embedded standard module `name`, whose text is `src`, once per thread
+fn parse_standard(name: &Rc<str>, src: &str) -> Result<Rc<ast::Module>, parser::ParseError> {
+    if let Some(module) = STANDARD_PARSED.with_borrow(|parsed| parsed.get(name).cloned()) {
+        return Ok(module);
+    }
+    let module = Rc::new(parser::parse(src)?);
+    STANDARD_PARSED.with_borrow_mut(|parsed| parsed.insert(name.clone(), module.clone()));
+    Ok(module)
 }
 
 /// Copies module `name` out of `root` as SANY's `MonolithSpecExtractor.module` does: from the
