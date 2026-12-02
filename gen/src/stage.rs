@@ -1447,9 +1447,16 @@ impl<'a> Gen<'a> {
             }
             _ => Err(format!("cannot compare {a:?} and {b:?}")),
         };
-        // anything else function-like has a domain other than field names
+        // TLC finds a record unequal to a model value and stops on comparing it with anything
+        // else that is not a record, such as an integer or a function on other keys, which is
+        // refused rather than raised
         let (Some((sa, fa)), Some((sb, fb))) = (parts(a)?, parts(b)?) else {
-            return Ok(V::C(CV::Bool(false)));
+            if matches!(a, V::C(CV::Model(_))) || matches!(b, V::C(CV::Model(_))) {
+                return Ok(V::C(CV::Bool(false)));
+            }
+            return Err(format!(
+                "cannot compare {a:?} and {b:?}, which TLC stops on"
+            ));
         };
         let same = self.eq(cx, &sa, &sb)?;
         let mut acc = same.clone();
@@ -1469,6 +1476,29 @@ impl<'a> Gen<'a> {
             let lacks = self.not(cx, has)?;
             let ok = self.or(cx, lacks, e)?;
             acc = self.and(cx, acc, ok)?;
+        }
+        Ok(acc)
+    }
+
+    /// A variant record `x` in the record set `[n : s, ...]`: it has exactly those fields,
+    /// each in its set, the field tests guarded by the field set matching
+    fn var_in_rec_set(&self, cx: &mut Cx, x: &V, fs: &[(String, V)]) -> R<V> {
+        let (shape, rf) = rec_parts(x).ok_or_else(|| format!("{x:?} is not a record"))?;
+        let names = CV::set(fs.iter().map(|(n, _)| CV::Str(n.clone())).collect());
+        let same = self.eq(cx, &shape, &V::C(names))?;
+        if matches!(same, V::C(CV::Bool(false))) {
+            return Ok(same);
+        }
+        let mut acc = same.clone();
+        for (n, s) in fs {
+            let Some((_, v)) = rf.iter().find(|(m, _)| m == n) else {
+                return Ok(V::C(CV::Bool(false)));
+            };
+            let inside = match &same {
+                V::B(g) => Self::under(cx, g, true, |cx| self.mem(cx, v, s))?,
+                _ => self.mem(cx, v, s)?,
+            };
+            acc = self.and(cx, acc, inside)?;
         }
         Ok(acc)
     }
@@ -2358,6 +2388,17 @@ impl<'a> Gen<'a> {
             }
             return Ok(acc);
         }
+        // of the described sets only a record set compares a record by its fields; the others
+        // are refused rather than guessed, as TLC stops on testing a record against a product
+        // or SUBSET, and a function set would need its domain matched to the field names
+        if let Var(..) = x {
+            return match sx {
+                SetX::RecSet(fs) => self.var_in_rec_set(cx, x, fs),
+                _ => Err(format!(
+                    "membership of a record whose fields vary in {sx:?}"
+                )),
+            };
+        }
         match sx {
             SetX::Product(ss) => {
                 if let Seq(t, code) = x {
@@ -2517,7 +2558,19 @@ impl<'a> Gen<'a> {
     fn mem_sym(&self, cx: &mut Cx, x: &V, sym: &Sym) -> R<V> {
         use V::*;
         // a record is a function on its field names, which no arm below compares
-        if let (Var(..), Sym::FuncSet(..)) = (x, sym) {
+        // and TLC stops on testing a record against numbers, strings, sequences, subsets or
+        // tuples, which is refused rather than raised
+        if let (
+            Var(..),
+            Sym::FuncSet(..)
+            | Sym::Int
+            | Sym::Nat
+            | Sym::Str
+            | Sym::Seq(_)
+            | Sym::Subset(_)
+            | Sym::Product(_),
+        ) = (x, sym)
+        {
             return Err(format!(
                 "membership of a record whose fields vary in {sym:?}"
             ));
@@ -2655,24 +2708,9 @@ impl<'a> Gen<'a> {
             },
             Sym::RecSet(fs) => match x {
                 Var(..) => {
-                    let (shape, rf) = rec_parts(x).unwrap();
-                    let names = CV::set(fs.iter().map(|(n, _)| CV::Str(n.clone())).collect());
-                    let same = self.eq(cx, &shape, &C(names))?;
-                    if matches!(same, C(CV::Bool(false))) {
-                        return Ok(same);
-                    }
-                    let mut acc = same.clone();
-                    for (n, s) in fs {
-                        let Some((_, v)) = rf.iter().find(|(m, _)| m == n) else {
-                            return Ok(C(CV::Bool(false)));
-                        };
-                        let inside = match &same {
-                            B(g) => Self::under(cx, g, true, |cx| self.mem(cx, v, &C(s.clone())))?,
-                            _ => self.mem(cx, v, &C(s.clone()))?,
-                        };
-                        acc = self.and(cx, acc, inside)?;
-                    }
-                    acc
+                    let fs: Vec<(String, V)> =
+                        fs.iter().map(|(n, s)| (n.clone(), C(s.clone()))).collect();
+                    self.var_in_rec_set(cx, x, &fs)?
                 }
                 Rec(rf) => {
                     let mut sorted = fs.clone();
@@ -3493,8 +3531,9 @@ impl<'a> Gen<'a> {
                 if w == 0 { "0u64".into() } else { code }
             }
             Ty::Set(u) => {
+                // a set over an empty universe, such as a field typed SUBSET {}, has no bits
                 let ws = self.to_mask(cx, v, u)?;
-                ws[0].0.clone()
+                ws.first().map_or_else(|| "0u64".into(), |(w, _)| w.clone())
             }
             Ty::Seq { elem, cap, cap_c } => match v {
                 V::Seq(t2, c) if **t2 == *t => c.clone(),
@@ -3618,10 +3657,15 @@ impl<'a> Gen<'a> {
                 let mut m = *shapes.idx.get(&names).ok_or_else(bad)? as u64;
                 let mut off = clog2(shapes.len() as u128);
                 for (n, ft) in fields {
+                    let fw = ft.width()?;
                     if let Some((_, x)) = fs.iter().find(|(k, _)| k == n) {
-                        m |= self.encode_const(ft, x)? << off;
+                        let bits = self.encode_const(ft, x)?;
+                        // a zero-width field may sit at bit 64, past where a shift is defined
+                        if fw > 0 {
+                            m |= bits << off;
+                        }
                     }
-                    off += ft.width()?;
+                    off += fw;
                 }
                 m
             }
@@ -3669,8 +3713,13 @@ impl<'a> Gen<'a> {
                 let mut off = 0;
                 let mut m = 0u64;
                 for ((_, x), (_, ft)) in g.iter().zip(&kv) {
-                    m |= self.encode_const(ft, x)? << off;
-                    off += ft.width()?;
+                    let fw = ft.width()?;
+                    let bits = self.encode_const(ft, x)?;
+                    // a zero-width field may sit at bit 64, past where a shift is defined
+                    if fw > 0 {
+                        m |= bits << off;
+                    }
+                    off += fw;
                 }
                 m
             }

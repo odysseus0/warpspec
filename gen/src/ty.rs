@@ -347,6 +347,26 @@ impl Ty {
         })
     }
 
+    /// Whether the path reads a field of a variant record, which a value may lack: TLC stops
+    /// on reading it there, so a bound on it is no bound on the packed field
+    pub fn reads_variant(&self, path: &[Step]) -> bool {
+        let Some((first, rest)) = path.split_first() else {
+            return false;
+        };
+        match (self, first) {
+            (Ty::Var { .. }, Step::Field(_)) => true,
+            (Ty::Fun(kv), Step::Key(k)) => kv
+                .iter()
+                .find(|(d, _)| d == k)
+                .is_some_and(|(_, t)| t.reads_variant(rest)),
+            (Ty::Rec(fs), Step::Field(f)) => fs
+                .iter()
+                .find(|(n, _)| n == f)
+                .is_some_and(|(_, t)| t.reads_variant(rest)),
+            _ => false,
+        }
+    }
+
     /// The type at a path of constant keys and field names
     pub fn at_mut(&mut self, path: &[Step]) -> R<&mut Ty> {
         let Some((first, rest)) = path.split_first() else {

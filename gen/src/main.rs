@@ -685,6 +685,11 @@ impl<'a> Gen<'a> {
         let Some((_, t)) = types.iter_mut().find(|(n, _)| n == var) else {
             return false;
         };
+        // a constraint on a field a variant record may lack stays a constraint, evaluated as
+        // TLC evaluates it, rather than a bound that skips the values lacking the field
+        if from_constraint && t.reads_variant(path) {
+            return false;
+        }
         let Ok(t) = t.at_mut(path) else { return false };
         match (t, is_len) {
             (Ty::Seq { cap, cap_c, .. }, true) => {
@@ -2047,6 +2052,53 @@ mod tests {
             "{:?}",
             buf.notes
         );
+    }
+
+    /// A variant record compared with or tested against what TLC stops on, or permuted by a
+    /// SYMMETRY in a field, is refused rather than given a value TLC never computes
+    #[test]
+    fn variant_records_refuse_what_tlc_stops_on() {
+        let main = |extra: &str, inv: &str| {
+            format!(
+                "EXTENDS Naturals, TLC\nCONSTANT P\nVARIABLES m, d\nTypeOK == m \\in [q : Nat] \\cup [who : P]\nInit == m = [q |-> 0] /\\ d = {{\"q\"}}\nNext == m' = [who |-> CHOOSE p \\in P : TRUE] /\\ d' = d\n{extra}\nInv == {inv}"
+            )
+        };
+        let cfg = "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n";
+        let cases = [
+            // TLC: comparing a record with an integer is an error
+            (
+                "varint",
+                main("", "m /= 0"),
+                cfg.to_string(),
+                "which TLC stops on",
+            ),
+            // TLC: testing a record for membership in Nat is an error
+            (
+                "varnat",
+                main("", "m \\notin Nat"),
+                cfg.to_string(),
+                "membership of a record whose fields vary",
+            ),
+            // TLC: [q |-> 0] is in [d -> Nat] while d = {"q"}
+            (
+                "varfuncset",
+                main("", "m \\in [d -> Nat] \\/ m.who \\in P"),
+                cfg.to_string(),
+                "membership of a record whose fields vary",
+            ),
+            (
+                "varsymmetry",
+                main("Perms == Permutations(P)", "TRUE"),
+                format!("{cfg}SYMMETRY Perms\n"),
+                "SYMMETRY permutes field who",
+            ),
+        ];
+        for (case, body, cfg, want) in cases {
+            let err = compile_main(case, &[("Main", &body)], &cfg)
+                .err()
+                .unwrap_or_else(|| panic!("{case} must be refused"));
+            assert!(format!("{err:?}").contains(want), "{case}: {err:?}");
+        }
     }
 
     /// CommunityModules and TLCExt load from the generator itself when no --lib is given, and
