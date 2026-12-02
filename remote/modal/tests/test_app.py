@@ -63,3 +63,50 @@ def test_image_pins_match_the_lockfile():
     for pin in (app.PYDANTIC, app.FASTAPI):
         name, version = re.fullmatch(r"([a-z]+)(?:\[\w+\])?==(.+)", pin).groups()
         assert f'name = "{name}"\nversion = "{version}"' in lock, pin
+
+
+def test_untrusted_functions_and_check_job_never_take_a_pickle(monkeypatch):
+    seen = {}
+    real = modal.App.function
+
+    def recording(self, *args, **kw):
+        wrap = real(self, *args, **kw)
+
+        def decorate(f):
+            # the web function arrives wrapped by its other decorators, and isn't checked here
+            seen[getattr(f, "__name__", None)] = kw
+            return wrap(f)
+
+        return decorate
+
+    monkeypatch.setattr(modal.App, "function", recording)
+    load_app()
+    for name in ("build_model", "run_l40s", "run_h100", "check_job"):
+        assert seen[name].get("allow_pickle") is False, name
+    for name in ("build_model", "run_l40s", "run_h100"):
+        assert seen[name]["block_network"] and seen[name]["restrict_modal_access"], name
+
+
+@pytest.mark.parametrize(
+    "raised,expected",
+    [
+        (modal.exception.FunctionCallError("ValueError('not a compile outcome')"), "JobFailed"),
+        (modal.exception.InternalFailure("container died"), "JobFailed"),
+        (modal.exception.FunctionTimeoutError("600 s"), "JobTimedOut"),
+        (modal.exception.OutputExpiredError("gone"), "JobNotFound"),
+        (modal.exception.TimeoutError("still running"), None),
+    ],
+)
+def test_the_backend_tells_a_crashed_job_from_one_still_running(monkeypatch, raised, expected):
+    app = load_app()
+
+    class Call:
+        def get(self, timeout):
+            raise raised
+
+    monkeypatch.setattr(modal.FunctionCall, "from_id", staticmethod(lambda job_id: Call()))
+    if expected is None:
+        assert app.ModalBackend().result("fc-1", 0) is None
+    else:
+        with pytest.raises(getattr(app, expected)):
+            app.ModalBackend().result("fc-1", 0)

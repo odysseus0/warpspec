@@ -47,6 +47,9 @@ describe("CheckResponse", () => {
     const decoded = Schema.decodeUnknownSync(CheckResponse)(withNotes)
     expect(Schema.encodeSync(CheckResponse)(decoded)).toEqual(withNotes)
     expect(Schema.encodeSync(CheckResponse)(Schema.decodeUnknownSync(CheckResponse)(OK_RESPONSE))).not.toHaveProperty("notes")
+    // characters are code points, as the backend counts them, not UTF-16 units
+    const astral = { ...OK_RESPONSE, notes: ["\u{1F600}".repeat(1000)] }
+    expect(Either.isRight(Schema.decodeUnknownEither(CheckResponse)(astral))).toBe(true)
   })
 
   it.each([

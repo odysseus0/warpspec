@@ -338,9 +338,41 @@ def test_compile_keeps_the_generators_notes_scrubbed(layout):
     out = compile_model(req(), layout, base_env={}, run=FakeToolchain(layout, gen=done(err=err)))
     assert isinstance(out, Built)
     assert out.notes == (
-        'ASSUME Assert(FALSE, "x") at Spec.tla not checked',
         "SAFETY ONLY: PROPERTY Live not checked (--skip-liveness)",
+        'ASSUME Assert(FALSE, "x") at Spec.tla not checked',
     )
+
+
+def test_generator_notes_never_lose_what_was_left_unchecked():
+    skipped = "SAFETY ONLY: PROPERTY " + ", ".join(f"Prop{i}" for i in range(300)) + " not checked (--skip-liveness)"
+    assumes = [f"ASSUME A{i} at Spec.tla not checked" for i in range(70)]
+    other = ["PROPERTY Safe is []P with P a state predicate, checked as an invariant"]
+    stderr = "".join(f"note: {n}\n" for n in [*other, *assumes, skipped])
+    notes = pipeline.generator_notes(stderr)
+    # every note fits the response, so the run's result is never refused for its notes
+    resp = CheckResponse(
+        status="ok",
+        job_id="j",
+        distinct=1,
+        generated=1,
+        depth=0,
+        elapsed_ms=0,
+        compile_ms=0,
+        gpu_ms=0,
+        cached=False,
+        notes=list(notes),
+    )
+    assert len(resp.notes) == 64
+    # the overlong summary keeps its head and its tail
+    assert notes[0].startswith("SAFETY ONLY: PROPERTY Prop0, ") and notes[0].endswith("not checked (--skip-liveness)")
+    assert len(notes[0]) == 1000
+    assert list(notes[1:63]) == assumes[:62]
+    # the 8 ASSUMEs and 1 other note left out are counted in an entry the CLI reads as an unchecked ASSUME
+    assert (
+        notes[63]
+        == "ASSUME entries: 8 more not checked, and 1 other notes, not listed (a response carries at most 64 notes)"
+    )
+    assert pipeline.generator_notes("note: a\nnote: b\n") == ("a", "b")
 
 
 def test_untrusted_results_are_parsed_back_from_plain_data():

@@ -65,6 +65,11 @@ export const CheckRequest = Schema.Struct({
 )
 export type CheckRequest = typeof CheckRequest.Type
 
+/** At most MAX_NOTE_CHARS characters, counted as code points as the backend and client count them */
+const Note = Schema.String.pipe(
+  Schema.filter((s) => [...s].length <= MAX_NOTE_CHARS, { message: () => `a note has at most ${MAX_NOTE_CHARS} characters` }),
+)
+
 const Count = Schema.NullOr(Schema.NonNegativeInt)
 const Millis = Schema.NonNegativeInt
 
@@ -83,7 +88,7 @@ export const CheckResponse = Schema.Struct({
   error: Schema.optional(Schema.String),
   trace: Schema.optional(Schema.Array(Schema.String)),
   // the generator's notes, such as ASSUMEs it could not evaluate; absent when there are none
-  notes: Schema.optional(Schema.Array(Schema.String.pipe(Schema.maxLength(MAX_NOTE_CHARS))).pipe(Schema.maxItems(MAX_NOTES))),
+  notes: Schema.optional(Schema.Array(Note).pipe(Schema.maxItems(MAX_NOTES))),
 }).pipe(
   Schema.filter((r) => {
     const counts = [r.distinct, r.generated, r.depth]

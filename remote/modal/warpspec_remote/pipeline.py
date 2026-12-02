@@ -460,10 +460,38 @@ _LIVE_ON = re.compile(r"^[ \t]*pub const ON: bool = true;", re.MULTILINE)
 _NOTE = re.compile(r"^note: (.+)$", re.MULTILINE)
 
 
+def _unchecked_assume(note: str) -> bool:
+    # the test the CLI sorts notes into `unchecked_assumptions` with (cli/src/generator.rs)
+    return note.startswith("ASSUME ") and " not checked" in note
+
+
+def _fit_note(note: str) -> str:
+    """`note` within MAX_NOTE_CHARS, keeping its start and end, which say what it is about and
+    whether it was checked"""
+    if len(note) <= MAX_NOTE_CHARS:
+        return note
+    half = (MAX_NOTE_CHARS - 3) // 2
+    return note[:half] + "..." + note[-(MAX_NOTE_CHARS - 3 - half) :]
+
+
 def generator_notes(stderr: str) -> tuple[str, ...]:
-    """The generator's `note:` lines, scrubbed of server paths, as many as a response carries"""
-    found = (scrub(n, MAX_NOTE_CHARS) for n in _NOTE.findall(_ANSI.sub("", stderr)))
-    return tuple(n for n in found if n)[:MAX_NOTES]
+    """The generator's `note:` lines, scrubbed of server paths and within a response's bounds.
+    What a report must not lose comes first: the PROPERTY entries left unchecked, then the ASSUMEs
+    the generator could not evaluate. When there are more notes than a response carries, the last
+    one counts what was left out, and is itself an unchecked ASSUME when an ASSUME was among them"""
+    found = [_fit_note(n) for n in (scrub(n, 1 << 20) for n in _NOTE.findall(_ANSI.sub("", stderr))) if n]
+    notes = sorted(found, key=lambda n: 0 if n.startswith("SAFETY ONLY") else 1 if _unchecked_assume(n) else 2)
+    if len(notes) <= MAX_NOTES:
+        return tuple(notes)
+    kept, dropped = notes[: MAX_NOTES - 1], notes[MAX_NOTES - 1 :]
+    assumes = sum(map(_unchecked_assume, dropped))
+    cap = f"a response carries at most {MAX_NOTES} notes"
+    last = (
+        f"ASSUME entries: {assumes} more not checked, and {len(dropped) - assumes} other notes, not listed ({cap})"
+        if assumes
+        else f"{len(dropped)} more notes not listed ({cap})"
+    )
+    return (*kept, last)
 
 
 def checks_properties(src: str) -> bool:

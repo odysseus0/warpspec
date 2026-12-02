@@ -86,7 +86,7 @@ its fields.
 | `invariant_name` | string | Present exactly when `status` is `invariant` |
 | `error` | string | Present exactly when `status` is `error` or `unsupported`. Server paths are scrubbed. When the search itself failed, it is the host's comma-separated `checker error:` list as printed (such as `encoding overflow` or `error evaluating invariant Inv`), which `warpspec` ranks into the same exit codes as a local run; when the generator refused the spec, it is the generator's report |
 | `trace` | array of strings | Reserved for counterexample traces; never sent by version 1 |
-| `notes` | array of strings | The generator's notes, such as an `ASSUME` it could not evaluate (`ASSUME ... not checked`) or the `PROPERTY` entries `skip_liveness` left unchecked. At most 64, each at most 1000 characters, server paths scrubbed. Absent when there are none, which older backends also send |
+| `notes` | array of strings | The generator's notes, such as an `ASSUME` it could not evaluate (`ASSUME ... not checked`) or the `PROPERTY` entries `skip_liveness` left unchecked. At most 64, each at most 1000 characters (Unicode code points), server paths scrubbed. Skipped `PROPERTY` entries and unchecked `ASSUME`s come first; a longer note keeps its start and end, and when there are more than 64 the last note counts those left out (as an `ASSUME ... not checked` note when an `ASSUME` was among them). Absent when there are none, which older backends also send |
 
 A spec violation is a `200` with `status` other than `ok`; only gateway and backend failures use
 error codes.
