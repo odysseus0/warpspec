@@ -382,6 +382,8 @@ models! {
     live_weak => "../../model/gen/live_weak.rs",
     live_unfair => "../../model/gen/live_unfair.rs",
     live_eachdone => "../../model/gen/live_eachdone.rs",
+    live_loop => "../../model/gen/live_loop.rs",
+    live_anglestutter => "../../model/gen/live_anglestutter.rs",
 }
 
 // a batch of the corpus models that generate, listed by cargo xtask verify sweep-check in the file

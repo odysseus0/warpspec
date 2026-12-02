@@ -293,6 +293,21 @@ fn atom_error<P: Spec>(base: usize, code: u32) -> Result<()> {
 /// `liveness_violated`. With `decode`, a violated temporal property's lasso is printed to
 /// stderr as TLC prints it and its decoded states go in the object's `counterexample`
 pub fn run<P: Spec>(inline: bool, threads: usize, decode: bool) -> Result<Value> {
+    let mut text = None;
+    let out = search::<P>(inline, threads, decode.then_some(&mut text))?;
+    if let Some(text) = text {
+        eprint!("{text}");
+    }
+
+    Ok(out)
+}
+
+/// `run`, writing the lasso's text to `text` in place of printing it
+fn search<P: Spec>(
+    inline: bool,
+    threads: usize,
+    text: Option<&mut Option<String>>,
+) -> Result<Value> {
     let start = Instant::now();
     let sw = P::LIVE_STATE_ATOMS.div_ceil(64).max(1);
     let ew = P::LIVE_STEP_ATOMS.div_ceil(64).max(1);
@@ -487,11 +502,11 @@ pub fn run<P: Spec>(inline: bool, threads: usize, decode: bool) -> Result<Value>
                 Some((search_s, t_live.elapsed().as_secs_f64(), product_nodes)),
             );
             out["check"] = json!(k);
-            if decode {
+            if let Some(text) = text {
                 // the counterexample goes to stderr as TLC prints it and into the JSON
                 match render_lasso::<P>(c.0, &lasso) {
                     Ok(r) => {
-                        eprint!("{}", r.text);
+                        *text = Some(r.text);
                         out["counterexample"] = r.json;
                     }
                     Err(e) => eprintln!("no counterexample trace: {e}"),
@@ -999,7 +1014,9 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::generated::{live_eachdone, live_stayslow, live_unfair, live_weak};
+    use crate::generated::{
+        live_anglestutter, live_eachdone, live_loop, live_stayslow, live_unfair, live_weak,
+    };
     use crate::trace::tests::{TlcLoop, canon, tlc_lasso};
 
     /// Runs the fixture's liveness pass and compares its counterexample with TLC's in `log`:
@@ -1007,7 +1024,15 @@ mod tests {
     /// with `same`, when no other lasso of that shape exists, the same action arguments and
     /// states too
     fn check_lasso<P: Spec>(property: &str, log: &str, same: bool) -> Value {
-        let out = run::<P>(false, 2, true).unwrap();
+        let mut text = None;
+        let out = search::<P>(false, 2, Some(&mut text)).unwrap();
+        let text = text.expect("a lasso's text");
+        assert!(
+            text.starts_with(&format!(
+                "Error: Temporal property {property} was violated.\n"
+            )),
+            "{text}"
+        );
         assert_eq!(out["status"], "liveness_violated", "{out}");
         assert_eq!(out["property"], property);
         // the counterexample does not depend on how many threads search
@@ -1061,8 +1086,16 @@ mod tests {
             TlcLoop::Back(k, action) => {
                 assert_eq!(ce["back_to"]["state"], k);
                 assert_eq!(ce["back_to"]["action"], action.as_str());
+                assert!(
+                    text.ends_with(&format!("\n\nBack to state {k}: <{action}>\n\n")),
+                    "{text}"
+                );
             }
             TlcLoop::Stuttering => {
+                assert!(
+                    text.ends_with(&format!("\n\nState {}: Stuttering\n", ours.len() + 1)),
+                    "{text}"
+                );
                 assert_eq!(
                     ce["back_to"],
                     json!({"state": ours.len(), "action": "Stuttering"})
@@ -1083,6 +1116,30 @@ mod tests {
         assert_eq!(
             out["counterexample"]["back_to"],
             json!({"state": 1, "action": "Reset", "slot": 1})
+        );
+    }
+
+    #[test]
+    fn cycle_back_to_a_later_state() {
+        let out = check_lasso::<live_loop::Params>("BackHome", "regress/live_loop-w1.log", true);
+        assert_eq!(out["lasso"], json!({"stem": 1, "cycle": 2}));
+        assert_eq!(
+            out["counterexample"]["back_to"],
+            json!({"state": 2, "action": "Step", "slot": 0})
+        );
+    }
+
+    #[test]
+    fn unchanged_action_closes_as_stuttering() {
+        // Next is a no-op action, yet TLC names the repeated state stuttering
+        let out = check_lasso::<live_anglestutter::Params>(
+            "RepeatedAngle",
+            "regress/live_anglestutter-w1.log",
+            true,
+        );
+        assert_eq!(
+            out["counterexample"]["back_to"],
+            json!({"state": 1, "action": "Stuttering"})
         );
     }
 

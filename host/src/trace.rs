@@ -509,14 +509,15 @@ pub fn render_lasso<P: Spec>(property: &str, lasso: &Lasso<P::St>) -> Result<Ren
     }
 
     let (first, last) = (lasso.stem.len() + 1, all.len());
-    let back_to = match slot_between::<P>(all[last - 1], &lasso.cycle[0]) {
-        // TLC prints a state left forever by stuttering as one more state
-        None if lasso.cycle.len() == 1 => {
+    // a one-state cycle repeats that state, which TLC prints as stuttering even when an
+    // action of Next leaves it unchanged
+    let back_to = match (lasso.cycle.len(), slot_between::<P>(all[last - 1], &lasso.cycle[0])) {
+        (1, _) => {
             text.push_str(&format!("State {}: Stuttering\n", last + 1));
             json!({"state": last, "action": "Stuttering"})
         }
-        None => bail!("no slot builds lasso state {first} from state {last}"),
-        Some(k) => {
+        (_, None) => bail!("no slot builds lasso state {first} from state {last}"),
+        (_, Some(k)) => {
             text.push_str(&format!("Back to state {first}: <{}>\n\n", slot_name::<P>(k)));
             json!({"state": first, "action": slot_name::<P>(k), "slot": k})
         }

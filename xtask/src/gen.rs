@@ -291,6 +291,14 @@ pub const GEN_MODELS: &[GenModel] = &[
         "LiveTermEachDone.cfg",
         &[],
     ),
+    m("live_loop", "regress", "LiveLoop.tla", "LiveLoop.cfg", &[]),
+    m(
+        "live_anglestutter",
+        "regress",
+        "LiveReview.tla",
+        "LiveReviewAngleStutter.cfg",
+        &[],
+    ),
 ];
 
 /// Builds tla-gpu-gen from `root/gen` into `target` and returns the binary
