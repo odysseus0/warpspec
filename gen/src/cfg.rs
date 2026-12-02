@@ -71,7 +71,8 @@ pub fn parse(src: &str) -> Result<Cfg, String> {
 
 /// Removes the `[M]` of each `X = [M]v` in a CONSTANT section from `toks`, returning the
 /// position of its assignment among the section's `X = v` assignments, which `parse_cfg`
-/// lists in that order, and M
+/// lists in that order, and M. It reads the cfg as `parse_cfg` does, so a section keyword
+/// that a value or substitution holds, as in `Tag = {NEXT}`, starts no section
 fn take_scopes(toks: &mut Vec<Token>) -> Vec<(usize, String)> {
     let ident = |t: Option<&Token>| match t.map(|t| &t.tok) {
         Some(Tok::Ident(s)) => Some(s.clone()),
@@ -81,23 +82,61 @@ fn take_scopes(toks: &mut Vec<Token>) -> Vec<(usize, String)> {
     let (mut out, mut k, mut constant) = (Vec::new(), 0, false);
     let mut i = 0;
     while i < toks.len() {
-        if let Some(s) = ident(toks.get(i)) {
-            if SECTIONS.contains(&s.as_str()) {
-                constant = s.starts_with("CONSTANT");
-            } else if constant && op(toks.get(i + 1), "=") {
-                if op(toks.get(i + 2), "[")
-                    && let Some(m) = ident(toks.get(i + 3))
-                    && op(toks.get(i + 4), "]")
-                {
-                    out.push((k, m));
-                    toks.drain(i + 2..=i + 4);
-                }
-                k += 1;
-            }
+        let Some(s) = ident(toks.get(i)) else {
+            i += 1;
+            continue;
+        };
+        if SECTIONS.contains(&s.as_str()) {
+            constant = s.starts_with("CONSTANT");
+            // CHECK_DEADLOCK's TRUE or FALSE
+            i += if s == "CHECK_DEADLOCK" { 2 } else { 1 };
+            continue;
         }
         i += 1;
+        if !constant {
+            continue;
+        }
+        let scope = |i: usize| {
+            (op(toks.get(i), "[") && op(toks.get(i + 2), "]"))
+                .then(|| ident(toks.get(i + 1)))
+                .flatten()
+        };
+        if op(toks.get(i), "<-") {
+            i += 1;
+            if scope(i).is_some() {
+                i += 3;
+            }
+            i += 1;
+        } else if op(toks.get(i), "=") {
+            i += 1;
+            if let Some(m) = scope(i) {
+                out.push((k, m));
+                toks.drain(i..i + 3);
+            }
+            k += 1;
+            i = skip_value(toks, i);
+        }
     }
     out
+}
+
+/// The position after the cfg value at `i`, read as `parse_cfg`'s `cfg_val` reads it
+fn skip_value(toks: &[Token], i: usize) -> usize {
+    match toks.get(i).map(|t| &t.tok) {
+        Some(Tok::Op("-")) => i + 2,
+        Some(Tok::Op(o @ ("{" | "<<"))) => {
+            let close = if *o == "{" { "}" } else { ">>" };
+            let mut i = i + 1;
+            while i < toks.len() && !matches!(&toks[i].tok, Tok::Op(x) if *x == close) {
+                i = skip_value(toks, i);
+                if matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Op(","))) {
+                    i += 1;
+                }
+            }
+            i + 1
+        }
+        _ => i + 1,
+    }
 }
 
 /// The name the definition X of module M reads its cfg value under; no TLA+ name holds a `[`
@@ -137,9 +176,24 @@ pub fn scope_value(modules: &mut [Module], s: &ScopedValue) -> Result<(), String
         }
     }
     if !found {
-        return Err(format!(
-            "CONSTANT {x} = [{m}]: no loaded module {m} defines {x}"
-        ));
+        let loaded = modules
+            .iter()
+            .any(|md| md.name == *m || md.origins.values().any(|(om, _)| om == m));
+        let elsewhere = modules.iter().any(|md| {
+            md.defs.iter().any(|d| match md.origins.get(&d.name) {
+                Some((_, on)) => on == x,
+                None => d.name == *x,
+            })
+        });
+        // TLC also reaches a definition M takes from a module it extends or instantiates,
+        // which the definitions' origins do not tell apart from that module's own
+        return Err(if loaded && elsewhere {
+            format!(
+                "CONSTANT {x} = [{m}]: {m} does not define {x} itself; a value for a definition {m} takes from another module is not supported"
+            )
+        } else {
+            format!("CONSTANT {x} = [{m}]: no loaded module {m} defines {x}")
+        });
     }
     Ok(())
 }
@@ -162,7 +216,7 @@ mod tests {
     #[test]
     fn scoped_values_are_kept_apart_in_order() {
         let c = parse(
-            "CONSTANTS\n  A = 1\n  B = [M]b\n  F <- G\n  C = [N]{1, 2}\n  D = {x}\nCONSTANT E = [M]2\nINIT Init\nNEXT Next\n",
+            "CONSTANTS\n  A = 1\n  B = [M]b\n  F <- G\n  C = [N]{1, 2}\n  D = {x}\nCONSTANT E = [M]2\n  T = {NEXT, <<-1, INIT>>}\n  N = NEXT\n  V = [M]3\nINIT Init\nNEXT Next\n",
         )
         .unwrap();
         let plain: Vec<String> = c
@@ -173,7 +227,12 @@ mod tests {
             .collect();
         assert_eq!(
             plain,
-            vec!["A=Int(1)".to_string(), "D=Set([Model(\"x\")])".to_string()]
+            vec![
+                "A=Int(1)".to_string(),
+                "D=Set([Model(\"x\")])".to_string(),
+                "T=Set([Model(\"NEXT\"), Tuple([Int(-1), Model(\"INIT\")])])".to_string(),
+                "N=Model(\"NEXT\")".to_string(),
+            ]
         );
         let scoped: Vec<String> = c
             .scoped_values
@@ -186,6 +245,7 @@ mod tests {
                 "M.B=Model(\"b\")".to_string(),
                 "N.C=Set([Int(1), Int(2)])".to_string(),
                 "M.E=Int(2)".to_string(),
+                "M.V=Int(3)".to_string(),
             ]
         );
         assert_eq!(c.base.substitutions, vec![("F".into(), "G".into())]);

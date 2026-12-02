@@ -748,6 +748,18 @@
       ]
     },
     {
+      "path": "specs/regress/ScopedBoth.tla",
+      "models": [
+        {
+          "path": "specs/regress/ScopedBoth.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
       "path": "specs/regress/ParamStateLive.tla",
       "models": [
         {
@@ -760,6 +772,18 @@
         {
           "path": "specs/regress/ParamStateLiveBack.cfg",
           "result": "liveness failure: Back"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/ParamNest.tla",
+      "models": [
+        {
+          "path": "specs/regress/ParamNest.cfg",
+          "result": "success",
+          "distinctStates": 18,
+          "totalStates": 43,
+          "stateDepth": 6
         }
       ]
     }

@@ -289,11 +289,14 @@ fn load(
             })
             .collect();
         let own = params.get(&inst.name).map_or(&[][..], Vec::as_slice);
-        let implicit = group.iter().flat_map(|x| &x.constants).find(|c| {
-            !visible.contains(c.as_str())
-                && !own.contains(c)
-                && !inst.subs.iter().any(|(x, _)| x == *c)
-        });
+        let implicit = group
+            .iter()
+            .flat_map(|x| x.constants.iter().chain(&x.variables))
+            .find(|c| {
+                !visible.contains(c.as_str())
+                    && !own.contains(c)
+                    && !inst.subs.iter().any(|(x, _)| x == *c)
+            });
         if let Some(c) = implicit {
             eprintln!(
                 "note: INSTANCE {} not expanded: no {c} to substitute",
@@ -308,9 +311,22 @@ fn load(
                 .filter(|(x, e)| matches!(e, Ast::Ident(y) if y == x))
                 .map(|(x, _)| (m.name.clone(), x.clone())),
         );
+        // the definitions a WITH clause may name
+        let outer: HashMap<&str, &Def> = std::iter::once(&m)
+            .chain(out.iter())
+            .flat_map(|x| &x.defs)
+            .map(|d| (d.name.as_str(), &**d))
+            .collect();
         let expanded = match params.get(&inst.name) {
-            Some(ps) => pinst::expand(&inst, ps, &group),
-            None => pinst::check_group(&inst, &group)
+            // TLA+ forbids a parameter to redeclare a name of the module that defines it
+            Some(ps) if let Some(p) = ps.iter().find(|p| visible.contains(p.as_str())) => {
+                Err(format!(
+                    "parameter {p} of INSTANCE {} is already a name of {}",
+                    inst.module, m.name
+                ))
+            }
+            Some(ps) => pinst::expand(&inst, ps, &group, &outer),
+            None => pinst::check_group(&inst, &group, &outer)
                 .and_then(|()| tla_mc::instance::expand(&inst, &group)),
         };
         match expanded {
@@ -337,6 +353,19 @@ fn load(
                         uses.abstract_vars.insert(v.to_string());
                     }
                 }
+                // a substituted variable of an instance M makes stays one in each copy of M
+                let prefix = format!("{owner}!");
+                let nested: Vec<String> = x
+                    .defs
+                    .iter()
+                    .filter(|d| {
+                        d.name
+                            .strip_prefix(&prefix)
+                            .is_some_and(|n| uses.abstract_vars.contains(n))
+                    })
+                    .map(|d| d.name.clone())
+                    .collect();
+                uses.abstract_vars.extend(nested);
                 uses.inst_defs.extend(x.defs.iter().map(|d| d.name.clone()));
                 m.defs.extend(x.defs);
                 m.origins.extend(x.origins);
@@ -784,7 +813,6 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
         &mut skipped,
     )?;
     check_identity(&modules, &uses.identity)?;
-    check_one_definition(&modules)?;
     // the operators \\cdot and | are read as must mean nothing else in the spec
     if let (Some(a), Some(b)) = (&uses.cdot, &uses.oslash) {
         bail!("{a} uses \\cdot and {b} uses \\oslash or (/), which \\cdot is read as");
@@ -801,16 +829,13 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
         scope_subst(&mut modules, m, x, y)?;
     }
     for s in &scoped_values {
+        // TLC lets the substitution override the value, in either order
         if cfg
             .scoped_substitutions
             .iter()
             .any(|(m, x, _)| *m == s.module && *x == s.name)
         {
-            bail!(
-                "the cfg gives {}'s {} both a value and a substitution",
-                s.module,
-                s.name
-            );
+            continue;
         }
         // a module that did not load defines nothing, which its note explains
         if skipped.contains(&s.module) {
@@ -823,6 +848,8 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
         }
         cfg::scope_value(&mut modules, s).map_err(|e| eyre!(e))?;
     }
+    // after the cfg's scoped overrides, which can tell apart two definitions that were alike
+    check_one_definition(&modules)?;
     if cfg.view.is_some() {
         // TLC keeps the first state it reaches with each view, so which state stands for a
         // view, and what its successors and invariants give, depends on an exploration order
@@ -846,6 +873,7 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
         .chain(scoped_values.iter().map(|s| s.module.as_str()))
         .collect();
     let natives = bundled::natives(&modules, &uses.builtin_text, &substituted, &scoped);
+    let inst_enabled = stage::stated_enabled(&defs, &uses.inst_defs);
     let mut g = Gen {
         defs,
         natives,
@@ -862,6 +890,7 @@ fn compile(args: &Args, extra: &BTreeMap<String, BTreeSet<CV>>) -> Result<(Model
             .collect(),
         subst: cfg.substitutions.iter().cloned().collect(),
         abstract_vars: std::mem::take(&mut uses.abstract_vars),
+        inst_enabled,
         inst_defs: std::mem::take(&mut uses.inst_defs),
         memo: Default::default(),
         layout: None,
@@ -2103,17 +2132,89 @@ mod tests {
                 "CONSTANT Get = [N]v\nINIT Init\nNEXT Next\n",
                 "I!Get takes arguments",
             ),
+            // TLC primes C's variables under C's ENABLED as variables of their own, where
+            // substituting both by x' would make CanGo false
             (
-                "both",
+                "enabledinv",
                 &[
                     (
                         "Main",
-                        "VARIABLE x\nOne == 1\nI == INSTANCE N\nInit == x = I!Get\nNext == UNCHANGED x",
+                        "VARIABLE x\nP(k) == INSTANCE D WITH c <- k, d <- k\nInit == x = 0\nNext == UNCHANGED x\nInv == P(x)!CanGo",
                     ),
-                    ("N", "Get == 2"),
+                    (
+                        "D",
+                        "VARIABLES c, d\nStep == c' = 1 /\\ d' = 2\nCanGo == ENABLED Step",
+                    ),
                 ],
-                "CONSTANT Get = [N]v\nGet <-[N] One\nINIT Init\nNEXT Next\n",
-                "both a value and a substitution",
+                "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+                "under ENABLED of a parameterized instance is not supported",
+            ),
+            // TLC: semantic error, x' is action-level
+            (
+                "viadef",
+                &[
+                    (
+                        "Main",
+                        "VARIABLE x\nBad == x'\nP(k) == INSTANCE C WITH ctr <- Bad\nInit == x = 0\nNext == x' = 0 /\\ P(1)!Inc",
+                    ),
+                    c,
+                ],
+                behavior,
+                "P/1!Inc",
+            ),
+            // TLC: semantic error, nothing substitutes C's v
+            (
+                "implicitvar",
+                &[
+                    (
+                        "Main",
+                        "VARIABLE x\nP(k) == INSTANCE E WITH c <- k\nInit == x = P(1)!Read\nNext == UNCHANGED x",
+                    ),
+                    ("E", "VARIABLES c, v\nRead == c"),
+                ],
+                behavior,
+                "P/1!Read",
+            ),
+            // TLC: semantic error, the parameter redeclares Main's x
+            (
+                "shadow",
+                &[
+                    (
+                        "Main",
+                        "VARIABLES x, y\nP(y) == INSTANCE C WITH ctr <- y\nInit == x = 0 /\\ y = 0\nNext == P(x)!Inc /\\ UNCHANGED y",
+                    ),
+                    c,
+                ],
+                behavior,
+                "P/1!Inc",
+            ),
+            // the value tells A's LOCAL Val apart from B's, which one namespace cannot
+            (
+                "local",
+                &[
+                    (
+                        "Main",
+                        "EXTENDS A, B\nVARIABLE x\nInit == x = Read\nNext == UNCHANGED x",
+                    ),
+                    ("A", "LOCAL Val == 0\nRead == Val"),
+                    ("B", "Val == 0"),
+                ],
+                "CONSTANT Val = [A]1\nINIT Init\nNEXT Next\n",
+                "Val is defined in both A and B",
+            ),
+            // TLC gives M's Val, which M takes from N, the value
+            (
+                "inherited",
+                &[
+                    (
+                        "Main",
+                        "EXTENDS M\nVARIABLE x\nInit == x = Val\nNext == UNCHANGED x",
+                    ),
+                    ("M", "EXTENDS N"),
+                    ("N", "Val == 0"),
+                ],
+                "CONSTANT Val = [M]1\nINIT Init\nNEXT Next\n",
+                "M does not define Val itself",
             ),
         ];
         for (case, files, cfg, want) in cases {

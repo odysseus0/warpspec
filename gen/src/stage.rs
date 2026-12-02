@@ -392,6 +392,9 @@ pub struct Gen<'a> {
     pub abstract_vars: HashSet<String>,
     /// The definitions INSTANCE expansion produced
     pub inst_defs: HashSet<String>,
+    /// The operand of each `ENABLED` an instantiated module states, by address (see
+    /// `stated_enabled`)
+    pub inst_enabled: HashSet<usize>,
     pub memo: RefCell<HashMap<String, CV>>,
     pub layout: Option<Layout>,
     pub tmp: Cell<usize>,
@@ -6131,6 +6134,8 @@ impl<'a> Gen<'a> {
                 .collect(),
             conds: cx.conds.clone(),
             no_family: true,
+            // substitution does not reach the primes of an ENABLED that M states
+            fresh: self.inst_enabled.contains(&(a as *const Ast as usize)),
             ..Default::default()
         };
         let brs = self.enumerate(a, env, base)?;
@@ -6617,4 +6622,33 @@ impl<'a> Gen<'a> {
         let old = self.ev(cx, env, x)?;
         self.eq(cx, &new, &old)
     }
+}
+
+/// The operand of each `ENABLED` in the definitions `inst_defs` that INSTANCE produced, by
+/// address, except in the definitions of a top-level instance's WITH substitutions, which the
+/// instantiating module states: `I!__sub_x` but not `I!J!__sub_y`, which M states
+pub fn stated_enabled(defs: &HashMap<String, &Def>, inst_defs: &HashSet<String>) -> HashSet<usize> {
+    fn walk(a: &Ast, out: &mut HashSet<usize>) {
+        if let Ast::Temporal("ENABLED", xs) = a
+            && let [x] = xs.as_slice()
+        {
+            out.insert(x as *const Ast as usize);
+        }
+        tla_mc::compile::children(a)
+            .into_iter()
+            .for_each(|c| walk(c, out));
+    }
+    let mut out = HashSet::new();
+    for n in inst_defs {
+        let root_sub = n.matches('!').count() == 1
+            && n.rsplit('!')
+                .next()
+                .is_some_and(|x| x.starts_with("__sub_"));
+        if let Some(d) = defs.get(n)
+            && !root_sub
+        {
+            walk(&d.body, &mut out);
+        }
+    }
+    out
 }
