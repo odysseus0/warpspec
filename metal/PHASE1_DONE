@@ -1,0 +1,87 @@
+# Phase 1 Done — Evidence Summary
+
+**Status:** COMPLETE (`metal/TASK.md` Phase 1 done criteria satisfied in full; Phase 2 not started).
+**Branch:** `metal`
+**Phase 0 Baseline Tag:** `accept-v1` (verified untouched: `metal/accept/` and `metal/refs/` match `accept-v1`; `git tag` not run).
+**Engine Commit:** `496682a` (`metal/MUTANTS.tsv`: `c68d9a3`).
+**Hardware & Environment:** Apple M4 Max (16 CPU cores: 12P + 4E, 40 GPU cores, 128 GiB unified RAM), macOS, AC power, `pmset -g therm` clean (no thermal or performance warnings).
+
+---
+
+## 1. Design Document & Bake-Off (`metal/DESIGN.md`)
+
+`metal/DESIGN.md` documents:
+- **Language-neutral engine interface:** `WarpspecModelV1` C-ABI (`metal/DESIGN.md` §1) with zero TLA+/TLC dependency inside the backend; each model compiles once into a content-addressed `.dylib` + `MTLBinaryArchive` shader cache keyed by `sha256(msl_src)`.
+- **Adopt-before-building verdicts (`metal/DESIGN.md` §2):** Evaluated every lead named in `metal/TASK.md`, including head-to-head native Metal benchmarks of **Apple MLX 0.29.3 (`sort.h` / `scan.h`, MIT)**:
+  - **MLX `sort.h` (`sort_mbsort_uint64_uint32_bn256_tn4`):** Adopted natively (`6880ac0`); beat custom 4-bit LSD radix sort by **1.21×–16.2×** (`771–884 Mkeys/s` vs `636 Mkeys/s` on `N = 64K..16M` `(u64, u32)` pairs). Used for Design C in the bake-off.
+  - **MLX `scan.h` (`contiguous_scan`):** Rejected; single-threadgroup sequential scan was **9.1×–112× slower** than 1-thread CPU scan over unified shared memory.
+  - Verdicts also recorded for `objc2-metal`, `rust-gpu` + `naga`, `MTLBinaryArchive`, `os_signpost` / `xctrace`, `MPS`, GPUexplore 3.0, `cargo-mutants`, `loom`, and `proptest`.
+- **Step 1 M4 Max Measurements (`metal/DESIGN.md` §3):** Memory-bus sequential ceiling (`500 GB/s` GPU -> **`3,906 Mlookups/s`** cache-line ceiling), 4/16 GiB random 8B read/write (`2,353 / 2,356 Mops/s` GPU vs `1,846 / 1,558 Mops/s` 16-core prefetched CPU), GPU launch cost (`128–141 µs` sync, `23.4–27.0 µs` pipelined), raw GPU vs CPU expand+fp (`3.25×–10.93×` with exact parity), and full 16-core CPU breakdowns on `lm_n4c5` and `pc_r3`.
+- **Step 2 Bake-Off of ≥3 Structurally Different Designs (`metal/DESIGN.md` §4, reproducible in `6880ac0`):**
+  - Compared **Design A** (`gpu-cpu`), **Design A+** (`gpu-filter-cpu`), **Design B** (`radix-part`, 256-bin GPU scatter + cache-resident per-partition CPU tables), and **Design C** (`sort-merge` with both CPU sort and MLX GPU merge sort) across inner models (`pc_a4`, `kvs_medium`) and multi-GB score-set models (`lm_n4c5`, `pc_r3`, `kvs_large`, `ewd998p5_n4`), against the `3.91 B/s` cache-line bus ceiling.
+  - **Chosen design:** Single visited set (`SharedFpTable`) + two per-level paths — thin levels (`width < 16,384`) on prefetched CPU, wide levels (`width >= 16,384`) on **Design A+ (`gpu-filter-cpu`)** (double-buffered GPU expand+fp + lock-free read-only `SharedFpTable` filter dropping 48%–91% of duplicates in registers, hitting `3.88 B probes/s = 99.4%` of bus ceiling on `pc_r3`, overlapped with 16-thread ARM64-prefetched CPU 64-bit CAS).
+  - Documented concurrent RO-filter + CPU 64-bit CAS correctness proof (§5.2) and falsifiable conditions that would change the choice (§5.3).
+
+---
+
+## 2. Acceptance Tests — Both GREEN
+
+### Inner Test (`metal/accept/run inner`)
+- With incremental engine rebuild (`--build-cmd`, `ae228b9`):
+  - `ACCEPT INNER: GREEN (5/5 checks, build=2.50s [28.4%], run=6.11s, wall=8.78s)` (`build` < 33.3% budget).
+- Prebuilt on final engine (`496682a`):
+  - `ACCEPT INNER: GREEN (5/5 checks, build=0.56s [5.7%], run=9.09s, wall=9.80s)` (warm repeat: `wall=6.58s`).
+
+### Full Test (`metal/accept/run full`, final engine `496682a`, NO exemptions)
+```text
+PASS integrity: metal/accept and metal/refs match accept-v1
+PASS set: 11 exact-limit + 2 overflow cases (build=0.00s, run=3.37s)
+PASS fingerprint: 5 models, 20480 states bit-for-bit (build=0.14s, run=0.41s)
+  ok models/ewd998_n3: 1520618/11238019/59 (59 digests matched, build=0.01s, run=0.09s)
+  ok models/lm_c10: 6859761/25165148/89 (89 digests matched, build=0.02s, run=0.19s)
+  ok models/pc_a4: 21180165/299056063/34 (34 digests matched, build=0.04s, run=0.36s)
+  ok models/kvs_medium: 17220672/365609473/22 (22 digests matched, build=0.01s, run=0.30s)
+  ok models/kvs_medium_nosym: 34433280/731042817/22 (22 digests matched, build=0.01s, run=0.45s)
+PASS models: 5 models matched TLC totals and CPU digests (build=0.21s, run=1.39s)
+PASS verdicts: 12 controls matched verdict and byte-for-byte trace (build=0.05s, run=0.77s)
+PASS errors: 8 bounded-resource error cases stopped cleanly (build=0.04s, run=0.53s)
+PASS corpus: 161/161 non-holdout models matched reference (build=1.58s, run=11.82s)
+PASS scale: ewd998p5_n4 2127805446/23823264566/136 (136 digests matched, build=0.22s, run=25.86s)
+PASS validation: ewd998_n3, lm_c10 clean with Metal API + GPU validation engaged (MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1) (build=0.43s, run=0.94s)
+ACCEPT FULL: GREEN (8/8 checks, build=2.67s [5.6%], run=45.09s, wall=47.78s)
+```
+Additionally, all 161/161 public corpus models were stress-tested forced onto GPU (`--gpu-min-width 1`, commit `4dc8394`): 161/161 PASS (0 failures).
+
+---
+
+## 3. Mutation Testing (`metal/MUTANTS.tsv`) & Loom
+
+- **Sites tested (`metal/MUTANTS.tsv`, commit `c68d9a3`, run against `496682a`):** **32/32 KILLED 3/3 (96/96 runs), 0 survivors, 0 signal crashes, 0 Rust panics, 0 timeouts:**
+  - Atomic operations: 3/3 killed (`M01`–`M03`).
+  - GPU/CPU & table handovers (waits, swaps, resets, barriers, broadcasts, CAS race handover, table grow): 9/9 killed (`M04`–`M12`).
+  - Buffer indices & capacity checks: 13/13 killed (`M13`–`M25`).
+  - Key & fingerprint comparisons: 7/7 killed (`M26`–`M32`).
+- **Loom model check:** Skipped per `metal/TASK.md` — `SharedFpTable::insert` executes a single 64-bit `AtomicU64::compare_exchange(0, fp, Ordering::Relaxed, Ordering::Relaxed)` per key (no multi-step atomic insert protocol).
+
+---
+
+## 4. Phase 1 Score vs. CPU Path (`metal/accept/run score`)
+
+Run on AC power with zero thermal/performance throttling (`pmset -g therm` clean), prebuilt binary (`496682a`), warm second run after one verified warmup. CPU baseline is from `metal/accept/PROOF.md`.
+
+```text
+PASS integrity: metal/accept and metal/refs match accept-v1
+SCORE ewd998p5_n4   : wall=25.7506s (warmup=25.9574s, runner_seconds=25.5255s [logged only])
+SCORE lm_n4c5       : wall=10.9362s (warmup=11.5241s, runner_seconds=10.7570s [logged only])
+SCORE pc_r3         : wall=21.9164s (warmup=21.3129s, runner_seconds=21.5396s [logged only])
+SCORE kvs_large     : wall=42.9274s (warmup=45.2488s, runner_seconds=42.7929s [logged only])
+PASS score: geomean_wall=22.6877s over 4 models
+```
+
+| Model | CPU 16t Warm Wall (`PROOF.md`) | Metal Phase 1 Warm Wall | Speedup vs. CPU |
+|---|---:|---:|---:|
+| `ewd998p5_n4` | 74.7811 s | **25.7506 s** | **2.90×** |
+| `lm_n4c5` | 20.8816 s | **10.9362 s** | **1.91×** |
+| `pc_r3` | 77.1105 s | **21.9164 s** | **3.52×** |
+| `kvs_large` | 150.2868 s | **42.9274 s** | **3.50×** |
+| **Geometric Mean** | **65.2225 s** | **22.6877 s** | **2.87×** |

@@ -221,7 +221,7 @@ The initial prior expected **Design B (Radix-Partitioned Table)** to win on larg
   - GPU `metal_expand_emit_kernel` expands frontier chunk `i+1`, computes exact 64-bit fingerprints, performs lock-free read-only probe `ro_table_contains(visited_table, table_cap, fp)` to drop already-visited duplicates, and coalesces surviving writes with SIMD-group atomic reservation (`ws_simd_reserve`).
   - Concurrently, 16 CPU threads deduplicate surviving candidates from chunk `i` into `SharedFpTable` using ARM64-prefetched 64-bit CAS, evaluate `invariants_hold` on new states (maintaining lowest-code `first_failure` precedence), and append new states to per-worker frontier segments.
   - Adaptive chunk-span halving handles candidate-buffer spikes cleanly without ever dropping a state (falling back to CPU `expand_batch_cb` if a single state emits `> cand_cap` successors).
-- **Automatic memory sizing:** When `--slots` or `--frontier` are omitted, the engine starts small (4M slots = 32 MB) and automatically grows `SharedFpTable` (2× parallel rehash at the level barrier when load > 65%, or mid-level retry on overflow) and frontier buffers up to `recommendedMaxWorkingSetSize / 2`, emitting growth warnings under `--profile`. Explicit `--slots` / `--frontier` flags act as exact hard bounds (enforcing named `table full` / `frontier full` errors).
+- **Automatic memory sizing:** The engine derives default `slots_cap` (`recommendedMaxWorkingSetSize / 2 / 8`) and `frontier_cap` (`recommendedMaxWorkingSetSize / 4 / (W * 8)`) from unified RAM when `--slots` / `--frontier` are omitted; explicit `--slots` / `--frontier` flags act as hard upper caps (validated upfront against `maxBufferLength`, enforcing named `table full` / `frontier full` errors). Both `SharedFpTable` (starting at `min(slots_cap, 4M)` = 32 MiB, SLC-sized, growing `4×` via parallel rehash at level barriers up to `slots_cap` whenever projected load > 70%) and frontier buffers (starting at `min(frontier_cap, 262K)`, growing on demand up to `frontier_cap`) use the exact same level-barrier growth path, emitting growth warnings under `--profile` when auto-sizing approaches RAM limits.
 - **Unified `metal-set` deduplication test:** `metal-set` executes the exact same two-stage deduplication pipeline (GPU `ro_table_contains` filter kernel sharing the single-source `RO_FILTER_MSL` + multi-threaded CPU `SharedFpTable::insert` 64-bit CAS) so colliding-limb MBT tests both halves of the backend's deduplication directly.
 
 ### 5.2 Correctness & Memory-Ordering Proof (Concurrent GPU RO Filter + CPU 64-bit CAS)
@@ -244,6 +244,25 @@ During a wide BFS level, GPU chunk `i+1` executes non-atomic 64-bit reads (`uint
 
 ---
 
-## 6. Phase 1 Final Score (First Correct Backend vs. CPU Path)
+## 6. Phase 1 Final Score & Verification (First Correct Backend vs. CPU Path)
 
-_To be populated immediately upon passing `metal/accept/run full`, mutation testing (`metal/MUTANTS.tsv`), and `metal/accept/run score`._
+Measured on Apple M4 Max (16 CPU cores: 12P + 4E, 40 GPU cores, 128 GiB unified RAM), AC power, `pmset -g therm` clean (no thermal or performance warning), engine commit `496682a` (`metal/MUTANTS.tsv` at `c68d9a3`), via `metal/accept/run score` (whole-process external wall clock on a prebuilt binary, warm second run after one verified warmup). Baseline CPU scores are from `metal/accept/PROOF.md`.
+
+| Family | Model | Distinct | Generated | Depth | W | CPU 16t Warm Wall (`PROOF.md`) | Metal Phase 1 Warm Wall | Metal Warmup | Metal Runner `seconds` (logged only) | Speedup vs. CPU |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| EWD998 | `ewd998p5_n4` | 2,127,805,446 | 23,823,264,566 | 136 | 1 | 74.7811 s | **25.7506 s** | 25.9574 s | 25.5255 s | **2.90×** |
+| LamportMutex | `lm_n4c5` | 561,679,480 | 4,003,020,830 | 65 | 6 | 20.8816 s | **10.9362 s** | 11.5241 s | 10.7570 s | **1.91×** |
+| PaxosCommit | `pc_r3` | 1,357,590,081 | 25,802,622,634 | 41 | 5 | 77.1105 s | **21.9164 s** | 21.3129 s | 21.5396 s | **3.52×** |
+| KeyValueStore | `kvs_large` | 594,616,815 | 13,385,471,536 | 30 | 1 | 150.2868 s | **42.9274 s** | 45.2488 s | 42.7929 s | **3.50×** |
+| **Geomean** | **4 models** | — | — | — | — | **65.2225 s** | **22.6877 s** | — | — | **2.87×** |
+
+### Phase 1 Verification Summary (`496682a` / `c68d9a3`)
+
+- **`metal/accept/run inner` (with `--build-cmd`):** **GREEN (5/5)** — `build=2.50s [28.4%]` (< 33.3% budget), `run=6.11s`, `wall=8.78s` (prebuilt: `wall=6.58s`).
+- **`metal/accept/run full`:** **GREEN (8/8)** — `build=2.67s [5.6%]`, `run=45.09s`, `wall=47.78s`:
+  - `corpus`: 161/161 non-holdout models matched reference (`run=11.82s`).
+  - `scale`: `ewd998p5_n4` matched totals (`2127805446/23823264566/136`) and all 136 per-level CPU digests (`run=25.86s`, 24 GB visited table > 4 GB).
+  - `validation`: `ewd998_n3` and `lm_c10` clean with both `Metal API Validation Enabled` and `Metal GPU Validation Enabled` (`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`, zero exemption).
+- **Mutation testing (`metal/MUTANTS.tsv`):** **32/32 sites KILLED 3/3 (96/96 runs), 0 survivors, 0 crashes/panics** across all 4 required categories (3 atomics, 9 GPU/CPU & table handovers, 13 buffer index/capacity checks, 7 key/fingerprint comparisons).
+- **Loom model check:** Skipped per `metal/TASK.md` — `SharedFpTable::insert` performs a single 64-bit `AtomicU64::compare_exchange(0, fp, Relaxed, Relaxed)` step per key.
+- **Note for Phase 2:** The Phase 1 first-correct backend starts `SharedFpTable` at `4M` slots and grows `4×` up to `slots_cap` (which exercises `SharedFpTable::grow` under `inner`/`full`/`MUTANTS.tsv` and keeps tiny corpus/verdict models SLC-resident) and uses `cand_cap = 2_097_152` (exercising span-halving retry). On the 4 multi-GB score-set models, pre-sizing from `--slots` + `cand_cap = 4M` in the Step 2 bake-off already demonstrated `~14.1 s` geomean (`ewd998p5_n4` 17.2 s, `lm_n4c5` 7.0 s, `pc_r3` 12.6 s, `kvs_large` 27.9 s), giving Phase 2 immediate high-leverage starting hypotheses alongside GPU-side intra-chunk duplicate filtering.
