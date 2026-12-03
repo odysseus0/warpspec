@@ -1,0 +1,33 @@
+id	category	site	mutant	intended_check	caught_checks_3runs	killed_runs	status
+M01	atomic	dedup.rs:105	SharedFpTable::insert CAS replaced by non-atomic store	set/models	set,models;set,models;set,models	3/3	KILLED
+M02	atomic	msl_trans.rs:1590	ws_simd_reserve GPU atomic_fetch_add weakened to non-atomic load+store	models	models;models;models	3/3	KILLED
+M03	atomic	dedup.rs:388	run_metal_set full AtomicBool store dropped	set	set;set;set	3/3	KILLED
+M04	handover	metal_rt.rs:381	dispatch_1d_sync GPU->CPU waitUntilCompleted removed	fingerprint/set	set,fingerprint;set,fingerprint;set,fingerprint	3/3	KILLED
+M05	handover	bfs.rs:836	expand_level_gpu_cpu GPU->CPU waitUntilCompleted removed	models	models,errors;models,errors;models,errors	3/3	KILLED
+M06	handover	bfs.rs:790	launch_chunk cand_len reset moved after GPU dispatch (races with kernel)	models	models,errors;models,errors;models,errors	3/3	KILLED
+M07	handover	bfs.rs:469	run_bfs level-barrier cur_buf/next_buf swap removed	models	models,verdicts,errors;models,verdicts,errors;models,verdicts,errors	3/3	KILLED
+M08	handover	bfs.rs:908	expand_level_gpu_cpu double-buffer slot alternation weakened (reuses active slot)	models	models;models;models	3/3	KILLED
+M09	handover	msl_trans.rs:1592	ws_simd_reserve simd_broadcast handover removed	models	models,errors;models,errors;models,errors	3/3	KILLED
+M10	handover	msl_trans.rs:1655	metal_expand_emit_kernel TG reduction threadgroup_barrier removed	models	models;models;models	3/3	KILLED
+M11	handover	dedup.rs:107	SharedFpTable::insert CAS Err(actual) handover dropped (ignores race winner)	set/models	set,models;set,models;set,models	3/3	KILLED
+M12	handover	dedup.rs:199	SharedFpTable::grow rehashed table swap removed	models	models;models;models	3/3	KILLED
+M13	bounds_index	dedup.rs:99	SharedFpTable::insert linear probe bound weakened to 1	set	set,models,verdicts,errors;set,models,verdicts,errors;set,models,verdicts,errors	3/3	KILLED
+M14	bounds_index	dedup.rs:114	SharedFpTable::insert probe index wrap weakened (wraps to 1 instead of 0)	set	set;set;set	3/3	KILLED
+M15	bounds_index	dedup.rs:118	SharedFpTable::insert table-full return weakened (silently drops key as present)	set/errors	set,errors;set,errors;set,errors	3/3	KILLED
+M16	bounds_index	bfs.rs:241	run_bfs --slots oversize check weakened (truncates to 32-bit slot count)	errors	errors;errors;errors	3/3	KILLED
+M17	bounds_index	bfs.rs:260	run_bfs --frontier oversize check bypassed (accepts > maxBufferLength)	errors	errors;errors;errors	3/3	KILLED
+M18	bounds_index	bfs.rs:136	check_level_err unified frontier_cap check disabled (silently truncates frontier)	errors	errors;errors;errors	3/3	KILLED
+M19	bounds_index	bfs.rs:533	commit_batch_prefetched ERR_TABLE_FULL propagation dropped	errors	errors;errors;errors	3/3	KILLED
+M20	bounds_index	bfs.rs:857	expand_level_gpu_cpu cand_cap overflow retry disabled (silently drops tail candidates)	models	models;models;models	3/3	KILLED
+M21	bounds_index	msl_trans.rs:1618	metal_expand_emit_kernel frontier chunk base offset dropped (reads from 0)	models	models;models;models	3/3	KILLED
+M22	bounds_index	msl_trans.rs:1483	metal_fp_kernel state buffer index off-by-one	fingerprint	fingerprint;fingerprint;fingerprint	3/3	KILLED
+M23	bounds_index	msl_trans.rs:1280	ws_load_state multi-word word-offset index truncated to 1 bit	fingerprint/models	fingerprint,models;fingerprint,models;fingerprint,models	3/3	KILLED
+M24	bounds_index	msl_trans.rs:1288	ws_store_state multi-word word-offset index truncated to 1 bit	models	models;models;models	3/3	KILLED
+M25	bounds_index	metal_rt.rs:567	RO_FILTER_MSL::ro_table_contains wrap-around falsely returns found	set/models	set,models;set,models;set,models	3/3	KILLED
+M26	key_compare	dedup.rs:110	SharedFpTable::insert key equality weakened to low 32 bits	set	set;set;set	3/3	KILLED
+M27	key_compare	dedup.rs:104	SharedFpTable::insert empty-sentinel check weakened to low 32 bits (overwrites low32==0 keys)	set	set;set;set	3/3	KILLED
+M28	key_compare	dedup.rs:215	SharedFpTable::contains key equality weakened to low 32 bits	set	set;set;set	3/3	KILLED
+M29	key_compare	metal_rt.rs:563	RO_FILTER_MSL::ro_table_contains key equality weakened to low 32 bits	set/models	set;set;set	3/3	KILLED
+M30	key_compare	metal_rt.rs:564	RO_FILTER_MSL::ro_table_contains empty-sentinel returns true (found)	set/models	set,models,errors;set,models,errors;set,models,errors	3/3	KILLED
+M31	key_compare	bfs.rs:124	first_failure invariant-code precedence flipped (min -> max)	verdicts	verdicts;verdicts;verdicts	3/3	KILLED
+M32	key_compare	msl_trans.rs:1484	metal_fp_kernel fingerprint low bit flipped	fingerprint	fingerprint;fingerprint;fingerprint	3/3	KILLED
