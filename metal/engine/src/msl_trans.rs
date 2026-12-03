@@ -1627,16 +1627,12 @@ kernel void metal_expand_emit_kernel(
                     if (params.filter_mode != 0u && ro_table_contains(visited_table, params.table_cap, (fp))) {{ \
                         local_dropped_filt += uint64_t(j); \
                     }} else {{ \
-                        if (atomic_load_explicit(cand_len, memory_order_relaxed) >= uint32_t(params.cand_cap)) {{ \
-                            local_err |= ERR_CAND_FULL; \
+                        uint32_t pos = ws_simd_reserve(cand_len, simd_lane); \
+                        if (uint64_t(pos) < params.cand_cap) {{ \
+                            cand_fps[pos] = (fp); \
+                            ws_store_state(cand_states, uint64_t(pos), (t)); \
                         }} else {{ \
-                            uint32_t pos = ws_simd_reserve(cand_len, simd_lane); \
-                            if (uint64_t(pos) < params.cand_cap) {{ \
-                                cand_fps[pos] = (fp); \
-                                ws_store_state(cand_states, uint64_t(pos), (t)); \
-                            }} else {{ \
-                                local_err |= ERR_CAND_FULL; \
-                            }} \
+                            local_err |= ERR_CAND_FULL; \
                         }} \
                     }}
                 {slot_expand_body}

@@ -13,7 +13,6 @@
 //! RAM (`recommendedMaxWorkingSetSize`) and grow at the BFS level barrier from observed growth.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use clap::ValueEnum;
@@ -460,7 +459,11 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
                 )
             };
 
-        check_level_err(model, lvl_err, lvl_inv, cfg)?;
+        let mut final_err = lvl_err;
+        if lvl_added > frontier_cap {
+            final_err |= ERR_FRONTIER_FULL;
+        }
+        check_level_err(model, final_err, lvl_inv, cfg)?;
 
         // Update exponential moving upper estimate of new-states-per-frontier-state for auto-sizing
         if cur_len > 0 {
@@ -520,8 +523,43 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
     Ok(format_summary(model, &tot, secs, extra))
 }
 
+/// Shared candidate commitment helper used by BOTH paths (thin-level CPU and wide-level GPU+CPU):
+/// inserts `fps` into `SharedFpTable` with ARM64 prefetching, checks invariants on newly discovered
+/// states (tracking lowest failure code via `first_failure`), and appends new states to `next_words`.
+/// Returns `(added, err_flags, first_inv_code)`.
+#[inline]
+fn commit_batch_prefetched(
+    model: &LoadedModel,
+    table: &SharedFpTable,
+    fps: &[u64],
+    states: &[u64],
+    frontier_cap: u64,
+    next_words: &mut Vec<u64>,
+) -> (u64, u64, u32) {
+    let w = model.w();
+    let mut added = 0u64;
+    let mut err = 0u64;
+    let mut inv = 0u32;
+    let full = table.insert_batch_prefetched(fps, |off, _fp| {
+        added += 1;
+        let sl = &states[off * w..(off + 1) * w];
+        let code = model.invariants_one(sl);
+        if code != 0 {
+            err |= ERR_INVARIANT;
+            inv = first_failure(inv, code);
+        }
+        if (next_words.len() / w) as u64 <= frontier_cap {
+            next_words.extend_from_slice(sl);
+        }
+    });
+    if full {
+        err |= ERR_TABLE_FULL;
+    }
+    (added, err, inv)
+}
+
 /// Path 1 (Thin levels): CPU level expansion over `SharedFpTable` using batched `expand_batch_flat`
-/// + ARM64-prefetched `insert_batch_prefetched` with dynamic chunk work-stealing across 12P+4E cores.
+/// + `commit_batch_prefetched` across worker threads over disjoint frontier slices.
 #[allow(clippy::too_many_arguments)]
 fn expand_level_cpu_table(
     model: &LoadedModel,
@@ -535,11 +573,13 @@ fn expand_level_cpu_table(
 ) -> (u64, u64, u64, u64, u32, Vec<Vec<u64>>, LevelProfile) {
     let sg = SignpostGuard::begin(Phase::Expand, depth, cur_len as u64);
     let w = model.w();
-    const CHUNK: usize = 512;
     const LOCAL_CAP: usize = 4096;
-    let n_chunks = cur_len.div_ceil(CHUNK);
-    let idx = AtomicUsize::new(0);
-    let next_len = AtomicU64::new(0);
+    let use_workers = if cur_len < 1024 {
+        1
+    } else {
+        workers.min(cur_len.div_ceil(512))
+    };
+    let per_worker = cur_len.div_ceil(use_workers);
 
     struct WorkerRes {
         next_words: Vec<u64>,
@@ -554,9 +594,11 @@ fn expand_level_cpu_table(
 
     let t_wall = Instant::now();
     let results: Vec<WorkerRes> = std::thread::scope(|sc| {
-        let handles: Vec<_> = (0..workers.min(n_chunks.max(1)))
-            .map(|_| {
-                sc.spawn(|| {
+        let handles: Vec<_> = (0..use_workers)
+            .map(|tid| {
+                let w_lo = (tid * per_worker).min(cur_len);
+                let w_hi = ((tid + 1) * per_worker).min(cur_len);
+                sc.spawn(move || {
                     let mut res = WorkerRes {
                         next_words: Vec::new(),
                         gen_all: 0,
@@ -569,132 +611,105 @@ fn expand_level_cpu_table(
                     };
                     let mut out_fps = vec![0u64; LOCAL_CAP];
                     let mut out_states = vec![0u64; LOCAL_CAP * w];
+                    let mut pos = w_lo;
 
-                    loop {
-                        let c = idx.fetch_add(1, Ordering::Relaxed);
-                        if c >= n_chunks {
+                    while pos < w_hi {
+                        if res.err & ERR_TABLE_FULL != 0 || res.added > frontier_cap {
                             break;
                         }
-                        let mut pos = c * CHUNK;
-                        let end = (pos + CHUNK).min(cur_len);
+                        let t0 = Instant::now();
+                        let st = model.expand_batch_flat(
+                            &cur_words[pos * w..w_hi * w],
+                            w_hi - pos,
+                            inline,
+                            &mut out_fps,
+                            &mut out_states,
+                        );
+                        res.expand_ns += t0.elapsed().as_nanos() as u64;
 
-                        while pos < end {
-                            let t0 = Instant::now();
-                            let st = model.expand_batch_flat(
-                                &cur_words[pos * w..end * w],
-                                end - pos,
-                                inline,
-                                &mut out_fps,
-                                &mut out_states,
-                            );
-                            res.expand_ns += t0.elapsed().as_nanos() as u64;
-
-                            if st.overflow == 2 {
-                                // Single state produced > LOCAL_CAP successors (huge family loop): use callback
-                                struct CbCtx<'a> {
-                                    w: usize,
-                                    table: &'a SharedFpTable,
-                                    model: &'a LoadedModel,
-                                    res: &'a mut WorkerRes,
-                                    next_len: &'a AtomicU64,
-                                    frontier_cap: u64,
-                                }
-                                extern "C" fn on_emit(ctx: *mut c_void, fp: u64, sw: *const u64) {
-                                    let c = unsafe { &mut *(ctx as *mut CbCtx) };
-                                    if c.res.err & (ERR_TABLE_FULL | ERR_FRONTIER_FULL) != 0 {
-                                        return;
-                                    }
-                                    match c.table.insert(fp) {
-                                        0 => {}
-                                        1 => {
-                                            c.res.added += 1;
-                                            let sl = unsafe { std::slice::from_raw_parts(sw, c.w) };
-                                            let code = c.model.invariants_one(sl);
-                                            if code != 0 {
-                                                c.res.err |= ERR_INVARIANT;
-                                                c.res.inv = first_failure(c.res.inv, code);
-                                            }
-                                            let prev = c.next_len.fetch_add(1, Ordering::Relaxed);
-                                            if prev < c.frontier_cap {
-                                                c.res.next_words.extend_from_slice(sl);
-                                            } else {
-                                                c.res.err |= ERR_FRONTIER_FULL;
-                                            }
-                                        }
-                                        _ => c.res.err |= ERR_TABLE_FULL,
-                                    }
-                                }
-                                let mut cb_ctx = CbCtx {
-                                    w,
-                                    table,
-                                    model,
-                                    res: &mut res,
-                                    next_len: &next_len,
-                                    frontier_cap,
-                                };
-                                let mut cb_stats = ExpandBatchStats::default();
-                                (model.abi().expand_batch_cb)(
-                                    cur_words[pos * w..].as_ptr(),
-                                    1,
-                                    inline,
-                                    &mut cb_ctx as *mut CbCtx as *mut c_void,
-                                    on_emit,
-                                    &mut cb_stats,
-                                );
-                                res.gen_all += cb_stats.gen_all;
-                                res.gen_in += cb_stats.gen_in;
-                                if cb_stats.overflow != 0 {
-                                    res.err |= ERR_ENCODING;
-                                }
-                                if cb_stats.deadlock != 0 {
-                                    res.err |= ERR_DEADLOCK;
-                                }
-                                pos += 1;
-                                continue;
+                        if st.overflow == 2 {
+                            // Single state produced > LOCAL_CAP successors (huge family loop): use callback
+                            struct CbCtx<'a> {
+                                w: usize,
+                                table: &'a SharedFpTable,
+                                model: &'a LoadedModel,
+                                res: &'a mut WorkerRes,
+                                frontier_cap: u64,
                             }
-
-                            res.gen_all += st.gen_all;
-                            res.gen_in += st.gen_in;
-                            if st.overflow != 0 {
+                            extern "C" fn on_emit(ctx: *mut c_void, fp: u64, sw: *const u64) {
+                                let c = unsafe { &mut *(ctx as *mut CbCtx) };
+                                if c.res.err & ERR_TABLE_FULL != 0 || c.res.added > c.frontier_cap {
+                                    return;
+                                }
+                                match c.table.insert(fp) {
+                                    0 => {}
+                                    1 => {
+                                        c.res.added += 1;
+                                        let sl = unsafe { std::slice::from_raw_parts(sw, c.w) };
+                                        let code = c.model.invariants_one(sl);
+                                        if code != 0 {
+                                            c.res.err |= ERR_INVARIANT;
+                                            c.res.inv = first_failure(c.res.inv, code);
+                                        }
+                                        if (c.res.next_words.len() / c.w) as u64 <= c.frontier_cap {
+                                            c.res.next_words.extend_from_slice(sl);
+                                        }
+                                    }
+                                    _ => c.res.err |= ERR_TABLE_FULL,
+                                }
+                            }
+                            let mut cb_ctx = CbCtx {
+                                w,
+                                table,
+                                model,
+                                res: &mut res,
+                                frontier_cap,
+                            };
+                            let mut cb_stats = ExpandBatchStats::default();
+                            (model.abi().expand_batch_cb)(
+                                cur_words[pos * w..].as_ptr(),
+                                1,
+                                inline,
+                                &mut cb_ctx as *mut CbCtx as *mut c_void,
+                                on_emit,
+                                &mut cb_stats,
+                            );
+                            res.gen_all += cb_stats.gen_all;
+                            res.gen_in += cb_stats.gen_in;
+                            if cb_stats.overflow != 0 {
                                 res.err |= ERR_ENCODING;
                             }
-                            if st.deadlock != 0 {
+                            if cb_stats.deadlock != 0 {
                                 res.err |= ERR_DEADLOCK;
                             }
-                            pos += st.states_consumed;
+                            pos += 1;
+                            continue;
+                        }
 
-                            if st.emitted > 0 && res.err & (ERR_TABLE_FULL | ERR_FRONTIER_FULL) == 0
-                            {
-                                let t1 = Instant::now();
-                                let before_len = res.next_words.len();
-                                let mut batch_new = 0u64;
-                                let full = table.insert_batch_prefetched(
-                                    &out_fps[..st.emitted],
-                                    |j, _fp| {
-                                        batch_new += 1;
-                                        let sl = &out_states[j * w..(j + 1) * w];
-                                        let c = model.invariants_one(sl);
-                                        if c != 0 {
-                                            res.err |= ERR_INVARIANT;
-                                            res.inv = first_failure(res.inv, c);
-                                        }
-                                        res.next_words.extend_from_slice(sl);
-                                    },
-                                );
-                                if batch_new > 0 {
-                                    let prev = next_len.fetch_add(batch_new, Ordering::Relaxed);
-                                    if prev.saturating_add(batch_new) > frontier_cap {
-                                        res.err |= ERR_FRONTIER_FULL;
-                                        res.next_words.truncate(before_len);
-                                    } else {
-                                        res.added += batch_new;
-                                    }
-                                }
-                                if full {
-                                    res.err |= ERR_TABLE_FULL;
-                                }
-                                res.dedup_ns += t1.elapsed().as_nanos() as u64;
-                            }
+                        res.gen_all += st.gen_all;
+                        res.gen_in += st.gen_in;
+                        if st.overflow != 0 {
+                            res.err |= ERR_ENCODING;
+                        }
+                        if st.deadlock != 0 {
+                            res.err |= ERR_DEADLOCK;
+                        }
+                        pos += st.states_consumed;
+
+                        if st.emitted > 0 && res.err & ERR_TABLE_FULL == 0 {
+                            let t1 = Instant::now();
+                            let (ba, be, bi) = commit_batch_prefetched(
+                                model,
+                                table,
+                                &out_fps[..st.emitted],
+                                &out_states[..st.emitted * w],
+                                frontier_cap,
+                                &mut res.next_words,
+                            );
+                            res.added += ba;
+                            res.err |= be;
+                            res.inv = first_failure(res.inv, bi);
+                            res.dedup_ns += t1.elapsed().as_nanos() as u64;
                         }
                     }
                     res
@@ -778,7 +793,6 @@ fn expand_level_gpu_cpu(
     let mut err = 0u64;
     let mut inv = 0u32;
     let mut all_segs: Vec<Vec<u64>> = Vec::new();
-    let next_len_atomic = AtomicU64::new(0);
 
     let mut gpu_expand_ms = 0.0;
     let mut launch_wait_ms = 0.0;
@@ -921,7 +935,7 @@ fn expand_level_gpu_cpu(
             pos += next_count;
         }
 
-        if raw_len > 0 {
+        if raw_len > 0 && err & ERR_TABLE_FULL == 0 && added <= frontier_cap {
             let dd_sg = SignpostGuard::begin(Phase::Dedup, depth, raw_len as u64);
             let td = Instant::now();
             let fps_slice = slots[s_idx].0.as_slice::<u64>(raw_len);
@@ -933,8 +947,7 @@ fn expand_level_gpu_cpu(
                 fps_slice,
                 states_slice,
                 workers,
-                &next_len_atomic,
-                frontier_cap,
+                frontier_cap.saturating_sub(added),
             );
             dedup_ms += td.elapsed().as_secs_f64() * 1e3;
             dd_sg.finish(c_added);
@@ -972,8 +985,7 @@ fn dedup_candidates_cpu_table(
     fps: &[u64],
     states: &[u64],
     workers: usize,
-    next_len_atomic: &AtomicU64,
-    frontier_cap: u64,
+    frontier_rem: u64,
 ) -> (u64, u64, u32, Vec<Vec<u64>>) {
     let n = fps.len();
     let w = model.w();
@@ -998,35 +1010,21 @@ fn dedup_candidates_cpu_table(
 
                     let mut lo = w_lo;
                     while lo < w_hi {
-                        if local_err & (ERR_TABLE_FULL | ERR_FRONTIER_FULL) != 0 {
+                        if local_err & ERR_TABLE_FULL != 0 || local_added > frontier_rem {
                             break;
                         }
                         let hi = (lo + SUB).min(w_hi);
-                        let before_len = local_next.len();
-                        let mut batch_new = 0u64;
-                        let full = table.insert_batch_prefetched(&fps[lo..hi], |off, _fp| {
-                            let j = lo + off;
-                            batch_new += 1;
-                            let sl = &states[j * w..(j + 1) * w];
-                            let code = model.invariants_one(sl);
-                            if code != 0 {
-                                local_err |= ERR_INVARIANT;
-                                local_inv = first_failure(local_inv, code);
-                            }
-                            local_next.extend_from_slice(sl);
-                        });
-                        if batch_new > 0 {
-                            let prev = next_len_atomic.fetch_add(batch_new, Ordering::Relaxed);
-                            if prev.saturating_add(batch_new) > frontier_cap {
-                                local_err |= ERR_FRONTIER_FULL;
-                                local_next.truncate(before_len);
-                            } else {
-                                local_added += batch_new;
-                            }
-                        }
-                        if full {
-                            local_err |= ERR_TABLE_FULL;
-                        }
+                        let (ba, be, bi) = commit_batch_prefetched(
+                            model,
+                            table,
+                            &fps[lo..hi],
+                            &states[lo * w..hi * w],
+                            frontier_rem,
+                            &mut local_next,
+                        );
+                        local_added += ba;
+                        local_err |= be;
+                        local_inv = first_failure(local_inv, bi);
                         lo = hi;
                     }
                     (local_added, local_err, local_inv, local_next)
