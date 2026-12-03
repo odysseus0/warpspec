@@ -145,9 +145,12 @@ enum Cmd {
         /// Target frontier width for raw expand+fp benchmark
         #[arg(long, default_value_t = 1_048_576)]
         width: usize,
-        /// CPU threads for raw expand comparison
+        /// CPU threads for raw expand / sort comparison
         #[arg(long, default_value_t = 16)]
         threads: usize,
+        /// Benchmark custom GPU 4-bit LSD radix sort, parallel CPU sort, and CPU scan vs MLX
+        #[arg(long)]
+        sort_bench: bool,
     },
 }
 
@@ -276,9 +279,12 @@ fn main() -> Result<()> {
             model,
             width,
             threads,
+            sort_bench,
         } => {
             let ctx = MetalContext::new()?;
-            let out = if let Some(m) = model {
+            let out = if sort_bench {
+                bench::run_sort_scan_bench(&ctx, threads)?
+            } else if let Some(m) = model {
                 let loaded = load_model(&m, None)?;
                 bench::run_gpu_raw_expand_bench(&ctx, &loaded, width, threads)?
             } else {

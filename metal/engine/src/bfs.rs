@@ -1409,7 +1409,7 @@ fn run_radix_part_bfs(
 // ===========================================================================
 
 /// 16-pass (4-bit) strictly stable GPU LSD radix sort of `(keys, vals)` in unified shared memory.
-fn gpu_radix_sort_pairs(
+pub(crate) fn gpu_radix_sort_pairs(
     ctx: &MetalContext,
     util: &UtilityPipelines,
     keys_a: &mut SharedBuffer,
@@ -1482,7 +1482,7 @@ fn gpu_radix_sort_pairs(
 }
 
 /// Parallel CPU 8-bit MSD partition + per-partition unstable sort of `(u64, u32)` pairs.
-fn cpu_par_sort_pairs(keys: &[u64], out: &mut Vec<(u64, u32)>, workers: usize) {
+pub(crate) fn cpu_par_sort_pairs(keys: &[u64], out: &mut Vec<(u64, u32)>, workers: usize) {
     let n = keys.len();
     out.clear();
     if n == 0 {
@@ -1572,14 +1572,15 @@ fn run_sort_merge_bfs(
     let mut tg_stats_buf = ctx.alloc_shared(max_tgs * size_of::<TgStats>())?;
     let dummy_table = ctx.alloc_shared(64)?;
 
-    // Optional GPU radix sort scratch buffers
-    let max_sort_blocks = cand_cap.div_ceil(4096).max(1);
-    let mut sort_scratch = if cfg.gpu_sort {
+    // Optional GPU merge sort scratch buffers (adopted from Apple MLX sort.h)
+    let max_mlx_blocks = cand_cap.div_ceil(1024).max(1);
+    let sort_scratch = if cfg.gpu_sort {
         Some((
-            ctx.alloc_shared(cand_cap * 4)?,
-            ctx.alloc_shared(cand_cap * 8)?,
-            ctx.alloc_shared(cand_cap * 4)?,
-            ctx.alloc_shared(16 * max_sort_blocks * 4)?,
+            ctx.alloc_shared(cand_cap * 8)?,          // keys_a
+            ctx.alloc_shared(cand_cap * 4)?,          // vals_a
+            ctx.alloc_shared(cand_cap * 8)?,          // keys_b
+            ctx.alloc_shared(cand_cap * 4)?,          // vals_b
+            ctx.alloc_shared((max_mlx_blocks + 2) * 4)?, // part_buf
         ))
     } else {
         None
@@ -1725,26 +1726,24 @@ fn run_sort_merge_bfs(
                 uniq_fps.clear();
                 uniq_idx.clear();
 
-                if let (Some(u), Some((vals_a, keys_b, vals_b, hists))) =
-                    (util.as_ref(), sort_scratch.as_mut())
+                if let (Some(u), Some((keys_a, vals_a, keys_b, vals_b, part_buf))) =
+                    (util.as_ref(), sort_scratch.as_ref())
                 {
-                    // Initialize original indices 0..raw_len
-                    let va = vals_a.as_mut_slice::<u32>(raw_len);
-                    for (i, slot) in va.iter_mut().enumerate() {
-                        *slot = i as u32;
-                    }
-                    let _ = gpu_radix_sort_pairs(
-                        ctx,
+                    let (in_b, _) = ctx.mlx_merge_sort_pairs(
                         u,
-                        &mut cand_fps_buf,
+                        &cand_fps_buf,
+                        keys_a,
                         vals_a,
                         keys_b,
                         vals_b,
-                        hists,
+                        part_buf,
                         raw_len,
                     )?;
-                    let sk = cand_fps_buf.as_slice::<u64>(raw_len);
-                    let sv = vals_a.as_slice::<u32>(raw_len);
+                    let (sk, sv) = if in_b {
+                        (keys_b.as_slice::<u64>(raw_len), vals_b.as_slice::<u32>(raw_len))
+                    } else {
+                        (keys_a.as_slice::<u64>(raw_len), vals_a.as_slice::<u32>(raw_len))
+                    };
                     let mut prev = 0u64;
                     for i in 0..raw_len {
                         let k = sk[i];

@@ -483,3 +483,178 @@ pub fn run_gpu_raw_expand_bench(
         "gpu_vs_cpu_speedup": cpu_s / med_gpu_wall,
     }))
 }
+
+/// Benchmarks custom GPU 4-bit LSD radix sort, parallel CPU radix+pdqsort, and CPU exclusive scan
+/// on random 64-bit fingerprints for direct apples-to-apples comparison against MLX Metal kernels.
+pub fn run_sort_scan_bench(ctx: &MetalContext, threads: usize) -> Result<Value> {
+    use crate::bfs::{cpu_par_sort_pairs, gpu_radix_sort_pairs};
+
+    let util = ctx.compile_utility_pipelines()?;
+    let sizes = [65_536usize, 1_048_576, 4_194_304, 16_777_216];
+    let max_n = *sizes.last().unwrap();
+    let max_blocks = max_n.div_ceil(4096).max(1);
+
+    let mut orig_keys = vec![0u64; max_n];
+    let mut h = 0x1234_5678_9abc_def0u64;
+    for k in &mut orig_keys {
+        h = splitmix64(h);
+        *k = h | 1;
+    }
+
+    let mut keys_a = ctx.alloc_shared(max_n * 8)?;
+    let mut vals_a = ctx.alloc_shared(max_n * 4)?;
+    let mut keys_b = ctx.alloc_shared(max_n * 8)?;
+    let mut vals_b = ctx.alloc_shared(max_n * 4)?;
+    let mut hists = ctx.alloc_shared(16 * max_blocks * 4)?;
+    let mut keys_orig_buf = ctx.alloc_shared(max_n * 8)?;
+    let mlx_part_buf = ctx.alloc_shared((max_n.div_ceil(1024) + 2) * 4)?;
+
+    let mut sort_rows = Vec::new();
+    let mut cpu_out = Vec::with_capacity(max_n);
+
+    for &n in &sizes {
+        keys_orig_buf.as_mut_slice::<u64>(n).copy_from_slice(&orig_keys[..n]);
+
+        // Warmup + verify adopted MLX multi-block merge sort (single command buffer)
+        let (in_b, _) = ctx.mlx_merge_sort_pairs(
+            &util,
+            &keys_orig_buf,
+            &keys_a,
+            &vals_a,
+            &keys_b,
+            &vals_b,
+            &mlx_part_buf,
+            n,
+        )?;
+        {
+            let (sk, sv) = if in_b {
+                (keys_b.as_slice::<u64>(n), vals_b.as_slice::<u32>(n))
+            } else {
+                (keys_a.as_slice::<u64>(n), vals_a.as_slice::<u32>(n))
+            };
+            assert!(sk.windows(2).all(|w| w[0] <= w[1]), "MLX merge sort not sorted!");
+            for i in [0, 1, n / 2, n - 1] {
+                assert_eq!(orig_keys[sv[i] as usize], sk[i], "MLX merge sort idx mismatch!");
+            }
+        }
+        let mut mlx_wall_ms = Vec::new();
+        let mut mlx_hw_ms = Vec::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let (_, hw) = ctx.mlx_merge_sort_pairs(
+                &util,
+                &keys_orig_buf,
+                &keys_a,
+                &vals_a,
+                &keys_b,
+                &vals_b,
+                &mlx_part_buf,
+                n,
+            )?;
+            mlx_wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            mlx_hw_ms.push(hw);
+        }
+        mlx_wall_ms.sort_by(|a, b| a.total_cmp(b));
+        mlx_hw_ms.sort_by(|a, b| a.total_cmp(b));
+
+        // Warmup custom GPU radix sort
+        keys_a.as_mut_slice::<u64>(n).copy_from_slice(&orig_keys[..n]);
+        for (i, v) in vals_a.as_mut_slice::<u32>(n).iter_mut().enumerate() {
+            *v = i as u32;
+        }
+        let _ = gpu_radix_sort_pairs(
+            ctx,
+            &util,
+            &mut keys_a,
+            &mut vals_a,
+            &mut keys_b,
+            &mut vals_b,
+            &mut hists,
+            n,
+        )?;
+        // Verify sorted order
+        let sk = keys_a.as_slice::<u64>(n);
+        assert!(sk.windows(2).all(|w| w[0] <= w[1]), "custom GPU radix sort not sorted!");
+
+        let mut gpu_wall_ms = Vec::new();
+        let mut gpu_hw_ms = Vec::new();
+        for _ in 0..5 {
+            keys_a.as_mut_slice::<u64>(n).copy_from_slice(&orig_keys[..n]);
+            for (i, v) in vals_a.as_mut_slice::<u32>(n).iter_mut().enumerate() {
+                *v = i as u32;
+            }
+            let t0 = Instant::now();
+            let hw = gpu_radix_sort_pairs(
+                ctx,
+                &util,
+                &mut keys_a,
+                &mut vals_a,
+                &mut keys_b,
+                &mut vals_b,
+                &mut hists,
+                n,
+            )?;
+            gpu_wall_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            gpu_hw_ms.push(hw);
+        }
+        gpu_wall_ms.sort_by(|a, b| a.total_cmp(b));
+        gpu_hw_ms.sort_by(|a, b| a.total_cmp(b));
+
+        // Warmup + benchmark parallel CPU sort
+        cpu_par_sort_pairs(&orig_keys[..n], &mut cpu_out, threads);
+        assert!(cpu_out.windows(2).all(|w| w[0].0 <= w[1].0));
+        let mut cpu_ms = Vec::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            cpu_par_sort_pairs(&orig_keys[..n], &mut cpu_out, threads);
+            cpu_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        cpu_ms.sort_by(|a, b| a.total_cmp(b));
+
+        sort_rows.push(json!({
+            "n": n,
+            "mlx_merge_sort_wall_ms": mlx_wall_ms[2],
+            "mlx_merge_sort_hw_ms": mlx_hw_ms[2],
+            "mlx_merge_sort_mkeys_per_s": n as f64 / (mlx_wall_ms[2] * 1e-3) / 1e6,
+            "custom_gpu_radix_wall_ms": gpu_wall_ms[2],
+            "custom_gpu_radix_hw_ms": gpu_hw_ms[2],
+            "custom_gpu_radix_mkeys_per_s": n as f64 / (gpu_wall_ms[2] * 1e-3) / 1e6,
+            "cpu_par_sort_ms": cpu_ms[2],
+            "cpu_par_sort_mkeys_per_s": n as f64 / (cpu_ms[2] * 1e-3) / 1e6,
+            "cpu_threads": threads,
+        }));
+    }
+
+    // Benchmark CPU exclusive scan (u32) on [4096, 65536, 1M, 16M]
+    let mut scan_rows = Vec::new();
+    for &n in &[4_096usize, 65_536, 1_048_576, 16_777_216] {
+        let mut buf = vec![1u32; n];
+        let mut ts = Vec::new();
+        for _ in 0..7 {
+            buf.fill(1);
+            let t0 = Instant::now();
+            let mut sum = 0u32;
+            for v in &mut buf {
+                let c = *v;
+                *v = sum;
+                sum = sum.wrapping_add(c);
+            }
+            ts.push(t0.elapsed().as_secs_f64() * 1e3);
+            std::hint::black_box(sum);
+        }
+        ts.sort_by(|a, b| a.total_cmp(b));
+        let med_ms = ts[3];
+        let bw_gbs = (n as f64 * 8.0 / 1e9) / (med_ms * 1e-3);
+        scan_rows.push(json!({
+            "n": n,
+            "cpu_1t_scan_ms": med_ms,
+            "cpu_1t_scan_m_per_s": n as f64 / (med_ms * 1e-3) / 1e6,
+            "cpu_1t_scan_gb_per_s": bw_gbs,
+        }));
+    }
+
+    Ok(json!({
+        "sort_pairs_u64_u32": sort_rows,
+        "scan_u32": scan_rows,
+    }))
+}

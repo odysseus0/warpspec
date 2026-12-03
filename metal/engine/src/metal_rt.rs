@@ -327,12 +327,19 @@ impl MetalContext {
         let radix_hist_pipe = self.build_pipeline(lib.as_ref(), "util_radix_hist_kernel", None)?;
         let radix_scatter_pipe =
             self.build_pipeline(lib.as_ref(), "util_radix_scatter_kernel", None)?;
+        let mlx_mb_sort_pipe = self.build_pipeline(lib.as_ref(), "mlx_mb_block_sort", None)?;
+        let mlx_mb_part_pipe =
+            self.build_pipeline(lib.as_ref(), "mlx_mb_block_partition", None)?;
+        let mlx_mb_merge_pipe = self.build_pipeline(lib.as_ref(), "mlx_mb_block_merge", None)?;
         Ok(UtilityPipelines {
             noop_pipe,
             rand_read_pipe,
             rand_write_pipe,
             radix_hist_pipe,
             radix_scatter_pipe,
+            mlx_mb_sort_pipe,
+            mlx_mb_part_pipe,
+            mlx_mb_merge_pipe,
         })
     }
 
@@ -449,6 +456,109 @@ impl MetalContext {
         cb.commit();
         Ok(cb)
     }
+
+    /// Single-command-buffer GPU multi-block merge sort of `(uint64_t key, uint32_t idx)` pairs,
+    /// adopted from Apple MLX (`sort.h`, `bn256_tn4`).
+    /// Reads unsorted `keys_in[0..n]`, writes sorted keys + original indices into either
+    /// `(keys_a, vals_a)` (returns `false`) or `(keys_b, vals_b)` (returns `true`), plus GPU time in ms.
+    /// `part_buf` must hold at least `(n.div_ceil(1024) + 1) * 4` bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_merge_sort_pairs(
+        &self,
+        util: &UtilityPipelines,
+        keys_in: &SharedBuffer,
+        keys_a: &SharedBuffer,
+        vals_a: &SharedBuffer,
+        keys_b: &SharedBuffer,
+        vals_b: &SharedBuffer,
+        part_buf: &SharedBuffer,
+        n: usize,
+    ) -> Result<(bool, f64)> {
+        if n == 0 {
+            return Ok((false, 0.0));
+        }
+        const BLOCK_ELEMS: usize = 1024;
+        const TG_SIZE: usize = 256;
+        let n_blocks = n.div_ceil(BLOCK_ELEMS).max(1);
+
+        let cb = self
+            .queue
+            .commandBuffer()
+            .ok_or_else(|| eyre!("failed to create MTLCommandBuffer"))?;
+        let enc = cb
+            .computeCommandEncoder()
+            .ok_or_else(|| eyre!("failed to create MTLComputeCommandEncoder"))?;
+
+        let p0 = MlxMergeParams {
+            n: n as i32,
+            merge_tiles: 1,
+            n_blocks: n_blocks as i32,
+            _pad: 0,
+        };
+        enc.setComputePipelineState(util.mlx_mb_sort_pipe.as_ref());
+        unsafe {
+            bind_buffer(enc.as_ref(), keys_in, 0, 0);
+            bind_buffer(enc.as_ref(), keys_a, 0, 1);
+            bind_buffer(enc.as_ref(), vals_a, 0, 2);
+            bind_bytes(enc.as_ref(), &p0, 3);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: n_blocks, height: 1, depth: 1 },
+            MTLSize { width: TG_SIZE, height: 1, depth: 1 },
+        );
+
+        let mut ping = false; // false => current sorted runs are in (keys_a, vals_a)
+        let mut merge_tiles = 2usize;
+        let part_tg = (n_blocks + 1).min(1024).next_power_of_two().min(1024).max(32);
+        while (merge_tiles >> 1) < n_blocks {
+            let (cur_k, cur_v, nxt_k, nxt_v) = if !ping {
+                (keys_a, vals_a, keys_b, vals_b)
+            } else {
+                (keys_b, vals_b, keys_a, vals_a)
+            };
+            let pm = MlxMergeParams {
+                n: n as i32,
+                merge_tiles: merge_tiles as i32,
+                n_blocks: n_blocks as i32,
+                _pad: 0,
+            };
+
+            enc.setComputePipelineState(util.mlx_mb_part_pipe.as_ref());
+            unsafe {
+                bind_buffer(enc.as_ref(), part_buf, 0, 0);
+                bind_buffer(enc.as_ref(), cur_k, 0, 1);
+                bind_bytes(enc.as_ref(), &pm, 2);
+            }
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                MTLSize { width: 1, height: 1, depth: 1 },
+                MTLSize { width: part_tg, height: 1, depth: 1 },
+            );
+
+            enc.setComputePipelineState(util.mlx_mb_merge_pipe.as_ref());
+            unsafe {
+                bind_buffer(enc.as_ref(), part_buf, 0, 0);
+                bind_buffer(enc.as_ref(), cur_k, 0, 1);
+                bind_buffer(enc.as_ref(), cur_v, 0, 2);
+                bind_buffer(enc.as_ref(), nxt_k, 0, 3);
+                bind_buffer(enc.as_ref(), nxt_v, 0, 4);
+                bind_bytes(enc.as_ref(), &pm, 5);
+            }
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                MTLSize { width: n_blocks, height: 1, depth: 1 },
+                MTLSize { width: TG_SIZE, height: 1, depth: 1 },
+            );
+
+            ping = !ping;
+            merge_tiles <<= 1;
+        }
+
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        Self::check_cmd_buf(cb.as_ref())?;
+        let gpu_ms = (cb.GPUEndTime() - cb.GPUStartTime()).max(0.0) * 1e3;
+        Ok((ping, gpu_ms))
+    }
 }
 
 pub struct SharedBuffer {
@@ -524,6 +634,9 @@ pub struct UtilityPipelines {
     pub rand_write_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub radix_hist_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub radix_scatter_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub mlx_mb_sort_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub mlx_mb_part_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub mlx_mb_merge_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 }
 
 #[repr(C)]
@@ -541,6 +654,15 @@ pub struct RadixPassParams {
     pub shift: u32,
     pub num_blocks: u32,
     pub elems_per_block: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MlxMergeParams {
+    pub n: i32,
+    pub merge_tiles: i32,
+    pub n_blocks: i32,
+    pub _pad: i32,
 }
 
 pub unsafe fn bind_bytes<T>(enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, val: &T, index: usize) {
@@ -724,6 +846,289 @@ kernel void util_radix_scatter_kernel(
             bin_base[lid] += round_sum;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Adopted from Apple MLX (MIT License, Copyright © 2023-2024 Apple Inc.,
+// mlx/backend/metal/kernels/sort.h, CUB-derived multi-block merge sort).
+// Instantiated for (uint64_t key, uint32_t idx) pairs with BLOCK_THREADS=256,
+// N_PER_THREAD=4 (N_PER_BLOCK=1024), matching MLX's sort_mbsort_uint64_uint32_bn256_tn4.
+// ---------------------------------------------------------------------------
+struct MlxMergeParams {
+    int n;
+    int merge_tiles;
+    int n_blocks;
+    int _pad;
+};
+
+constant constexpr short MLX_BT = 256;
+constant constexpr short MLX_NT = 4;
+constant constexpr short MLX_NB = MLX_BT * MLX_NT; // 1024
+
+static inline short mlx_tg_merge_partition(
+    const threadgroup uint64_t* As,
+    const threadgroup uint64_t* Bs,
+    short A_sz,
+    short B_sz,
+    short sort_md
+) {
+    short A_st = max(short(0), short(sort_md - B_sz));
+    short A_ed = min(sort_md, A_sz);
+    while (A_st < A_ed) {
+        short md = A_st + (A_ed - A_st) / 2;
+        uint64_t a = As[md];
+        uint64_t b = Bs[sort_md - 1 - md];
+        if (b < a) {
+            A_ed = md;
+        } else {
+            A_st = md + 1;
+        }
+    }
+    return A_ed;
+}
+
+static inline int mlx_dev_merge_partition(
+    const device uint64_t* As,
+    const device uint64_t* Bs,
+    int A_sz,
+    int B_sz,
+    int sort_md
+) {
+    int A_st = max(0, sort_md - B_sz);
+    int A_ed = min(sort_md, A_sz);
+    while (A_st < A_ed) {
+        int md = A_st + (A_ed - A_st) / 2;
+        uint64_t a = As[md];
+        uint64_t b = Bs[sort_md - 1 - md];
+        if (b < a) {
+            A_ed = md;
+        } else {
+            A_st = md + 1;
+        }
+    }
+    return A_ed;
+}
+
+static inline void mlx_tg_merge_step(
+    const threadgroup uint64_t* As,
+    const threadgroup uint64_t* Bs,
+    const threadgroup uint32_t* As_idx,
+    const threadgroup uint32_t* Bs_idx,
+    short A_sz,
+    short B_sz,
+    thread uint64_t (&vals)[MLX_NT],
+    thread uint32_t (&idxs)[MLX_NT]
+) {
+    short a_idx = 0;
+    short b_idx = 0;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < MLX_NT; ++i) {
+        uint64_t a = (a_idx < A_sz) ? As[a_idx] : ~0ULL;
+        uint64_t b = (b_idx < B_sz) ? Bs[b_idx] : ~0ULL;
+        bool pred = (b_idx < B_sz) && (a_idx >= A_sz || (b < a));
+        vals[i] = pred ? b : a;
+        idxs[i] = pred ? Bs_idx[b_idx] : As_idx[a_idx];
+        b_idx += short(pred);
+        a_idx += short(!pred);
+    }
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mlx_mb_block_sort(
+    const device uint64_t* inp [[buffer(0)]],
+    device uint64_t* out_vals [[buffer(1)]],
+    device uint32_t* out_idxs [[buffer(2)]],
+    constant MlxMergeParams& p [[buffer(3)]],
+    uint tid [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]]
+) {
+    threadgroup uint64_t tgp_vals[MLX_NB];
+    threadgroup uint32_t tgp_idxs[MLX_NB];
+    int base_idx = int(tid) * int(MLX_NB);
+
+    for (short i = short(lid); i < MLX_NB; i += MLX_BT) {
+        int idx = base_idx + int(i);
+        tgp_vals[i] = (idx < p.n) ? inp[idx] : ~0ULL;
+        tgp_idxs[i] = uint32_t(idx);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int t_off = int(lid) * int(MLX_NT);
+    uint64_t thread_vals[MLX_NT];
+    uint32_t thread_idxs[MLX_NT];
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < MLX_NT; ++i) {
+        thread_vals[i] = tgp_vals[t_off + i];
+        thread_idxs[i] = tgp_idxs[t_off + i];
+    }
+
+    // Odd-even thread sort (N_PER_THREAD = 4)
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < MLX_NT; ++i) {
+        #pragma clang loop unroll(full)
+        for (short j = i & 1; j < MLX_NT - 1; j += 2) {
+            if (thread_vals[j + 1] < thread_vals[j]) {
+                uint64_t tv = thread_vals[j + 1]; thread_vals[j + 1] = thread_vals[j]; thread_vals[j] = tv;
+                uint32_t ti = thread_idxs[j + 1]; thread_idxs[j + 1] = thread_idxs[j]; thread_idxs[j] = ti;
+            }
+        }
+    }
+
+    for (int merge_threads = 2; merge_threads <= MLX_BT; merge_threads *= 2) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < MLX_NT; ++i) {
+            tgp_vals[t_off + i] = thread_vals[i];
+            tgp_idxs[t_off + i] = thread_idxs[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int merge_group = int(lid) / merge_threads;
+        int merge_lane = int(lid) % merge_threads;
+        int sort_sz = int(MLX_NT) * merge_threads;
+        int sort_st = sort_sz * merge_group;
+        int A_st = sort_st;
+        int B_st = sort_st + sort_sz / 2;
+        short A_sz = short(sort_sz / 2);
+        short B_sz = short(sort_sz / 2);
+        short sort_md = short(int(MLX_NT) * merge_lane);
+        short part = mlx_tg_merge_partition(tgp_vals + A_st, tgp_vals + B_st, A_sz, B_sz, sort_md);
+        mlx_tg_merge_step(
+            tgp_vals + A_st + part,
+            tgp_vals + B_st + (sort_md - part),
+            tgp_idxs + A_st + part,
+            tgp_idxs + B_st + (sort_md - part),
+            short(A_sz - part),
+            short(B_sz - (sort_md - part)),
+            thread_vals,
+            thread_idxs
+        );
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < MLX_NT; ++i) {
+        tgp_vals[t_off + i] = thread_vals[i];
+        tgp_idxs[t_off + i] = thread_idxs[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int i = int(lid); i < int(MLX_NB); i += int(MLX_BT)) {
+        int idx = base_idx + i;
+        if (idx < p.n) {
+            out_vals[idx] = tgp_vals[i];
+            out_idxs[idx] = tgp_idxs[i];
+        }
+    }
+}
+
+kernel void mlx_mb_block_partition(
+    device uint32_t* block_partitions [[buffer(0)]],
+    const device uint64_t* dev_vals [[buffer(1)]],
+    constant MlxMergeParams& p [[buffer(2)]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    for (int i = int(lid); i <= p.n_blocks; i += int(tg_size)) {
+        int merge_group = i / p.merge_tiles;
+        int merge_lane = i % p.merge_tiles;
+        int sort_sz = int(MLX_NB) * p.merge_tiles;
+        int sort_st = sort_sz * merge_group;
+        int A_st = min(p.n, sort_st);
+        int A_ed = min(p.n, sort_st + sort_sz / 2);
+        int B_st = A_ed;
+        int B_ed = min(p.n, B_st + sort_sz / 2);
+        int partition_at = min(B_ed - A_st, int(MLX_NB) * merge_lane);
+        int part = mlx_dev_merge_partition(dev_vals + A_st, dev_vals + B_st, A_ed - A_st, B_ed - B_st, partition_at);
+        block_partitions[i] = uint32_t(A_st + part);
+    }
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void mlx_mb_block_merge(
+    const device uint32_t* block_partitions [[buffer(0)]],
+    const device uint64_t* dev_vals_in [[buffer(1)]],
+    const device uint32_t* dev_idxs_in [[buffer(2)]],
+    device uint64_t* dev_vals_out [[buffer(3)]],
+    device uint32_t* dev_idxs_out [[buffer(4)]],
+    constant MlxMergeParams& p [[buffer(5)]],
+    uint tid [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]]
+) {
+    int block_idx = int(tid);
+    int merge_group = block_idx / p.merge_tiles;
+    int sort_sz = int(MLX_NB) * p.merge_tiles;
+    int sort_st = sort_sz * merge_group;
+    int sort_md = int(MLX_NB) * block_idx - sort_st;
+
+    int A_st = int(block_partitions[block_idx]);
+    int A_ed = int(block_partitions[block_idx + 1]);
+    int B_st = min(p.n, 2 * sort_st + sort_sz / 2 + sort_md - A_st);
+    int B_ed = min(p.n, 2 * sort_st + sort_sz / 2 + sort_md + int(MLX_NB) - A_ed);
+
+    if ((block_idx % p.merge_tiles) == p.merge_tiles - 1) {
+        A_ed = min(p.n, sort_st + sort_sz / 2);
+        B_ed = min(p.n, sort_st + sort_sz);
+    }
+
+    int A_sz = A_ed - A_st;
+    int B_sz = B_ed - B_st;
+
+    uint64_t thread_vals[MLX_NT];
+    uint32_t thread_idxs[MLX_NT];
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < MLX_NT; ++i) {
+        int idx = int(MLX_BT) * i + int(lid);
+        if (idx < (A_sz + B_sz)) {
+            thread_vals[i] = (idx < A_sz) ? dev_vals_in[A_st + idx] : dev_vals_in[B_st + idx - A_sz];
+            thread_idxs[i] = (idx < A_sz) ? dev_idxs_in[A_st + idx] : dev_idxs_in[B_st + idx - A_sz];
+        } else {
+            thread_vals[i] = ~0ULL;
+            thread_idxs[i] = 0u;
+        }
+    }
+
+    threadgroup uint64_t tgp_vals[MLX_NB];
+    threadgroup uint32_t tgp_idxs[MLX_NB];
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < MLX_NT; ++i) {
+        int idx = int(MLX_BT) * i + int(lid);
+        tgp_vals[idx] = thread_vals[i];
+        tgp_idxs[idx] = thread_idxs[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    short sort_md_local = short(min(A_sz + B_sz, int(MLX_NT) * int(lid)));
+    short A_st_local = mlx_tg_merge_partition(tgp_vals, tgp_vals + A_sz, short(A_sz), short(B_sz), sort_md_local);
+    short B_st_local = short(sort_md_local - A_st_local);
+    mlx_tg_merge_step(
+        tgp_vals + A_st_local,
+        tgp_vals + A_sz + B_st_local,
+        tgp_idxs + A_st_local,
+        tgp_idxs + A_sz + B_st_local,
+        short(A_sz - A_st_local),
+        short(B_sz - B_st_local),
+        thread_vals,
+        thread_idxs
+    );
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int t_off = int(lid) * int(MLX_NT);
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < MLX_NT; ++i) {
+        tgp_vals[t_off + i] = thread_vals[i];
+        tgp_idxs[t_off + i] = thread_idxs[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int base_idx = block_idx * int(MLX_NB);
+    for (int i = int(lid); i < int(MLX_NB); i += int(MLX_BT)) {
+        int idx = base_idx + i;
+        if (idx < p.n) {
+            dev_vals_out[idx] = tgp_vals[i];
+            dev_idxs_out[idx] = tgp_idxs[i];
+        }
     }
 }
 "#;
