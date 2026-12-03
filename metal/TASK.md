@@ -198,6 +198,12 @@ Trace, CPU counters) lines up with them. Every structural hypothesis in
   and tests, never needed for a correct or fast run; and the engine
   interface for front ends. The user's own controls stay where they are:
   the model's bounds in its config, and a memory and time budget.
+  Upstream today makes the user size the visited table and the frontier
+  buffers by hand (`--slots`, `--frontier`) and pick the device (`--cpu`,
+  `--gpu`). On Metal the engine sizes them itself from RAM and from the
+  growth it sees level by level, growing at the level barrier, and picks
+  the device; the flags stay as overrides. A wrong hand size must never
+  be the reason a run stops.
 - **Large buffers.** Size structures against this Mac's RAM. Buffers past
   4 GB need 64-bit indexing everywhere.
 - **Scope.** Safety checking, as on NVIDIA: invariants, deadlock,
@@ -438,7 +444,10 @@ path on all cores of this Mac is reported as it stands, a negative result.
   `cargo-mutants` for the Rust side of mutation testing; loom and
   proptest; published GPU sort, scan and partition kernels (MLX's Metal
   kernels, Metal Performance Shaders; not checked) and the hashing schemes
-  of GPUexplore 3.0 for the deduplication designs.
+  of GPUexplore 3.0 for the deduplication designs; `MTLBinaryArchive`
+  to cache compiled GPU pipelines, so a rerun never recompiles a kernel
+  (not checked); profile-guided optimization of the engine binary as a
+  Phase 2 candidate.
 - The acceptance test is fixed after `accept-v1`. If a check seems wrong, stop and
   report the evidence; George re-tags.
 - Every model in the acceptance test runs in full. A skipped, filtered or timed-out check is
