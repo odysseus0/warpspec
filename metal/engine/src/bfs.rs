@@ -206,7 +206,6 @@ fn ensure_frontier_buf(
     ctx: &MetalContext,
     buf: &mut SharedBuffer,
     needed_states: usize,
-    max_frontier: u64,
     w: usize,
 ) -> Result<()> {
     let needed_bytes = needed_states
@@ -216,8 +215,7 @@ fn ensure_frontier_buf(
     if needed_bytes <= buf.alloc_bytes {
         return Ok(());
     }
-    let max_bytes = checked_buf_bytes(max_frontier, w)?;
-    let target = needed_bytes.next_power_of_two().min(max_bytes);
+    let target = needed_bytes.next_power_of_two().min(ctx.max_buffer_len);
     *buf = ctx.alloc_shared(target)?;
     Ok(())
 }
@@ -327,9 +325,9 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
             &mut init_new,
         );
         check_level_err(model, seed_err, seed_inv, init_added, frontier_cap, cfg)?;
-        let n = init_added as usize;
+        let n = init_new.len() / w;
         if n > 0 {
-            ensure_frontier_buf(ctx, &mut cur_buf, n, frontier_cap, w)?;
+            ensure_frontier_buf(ctx, &mut cur_buf, n, w)?;
             cur_buf
                 .as_mut_slice::<u64>(n * w)
                 .copy_from_slice(&init_new[..n * w]);
@@ -453,9 +451,9 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
 
         // Copy per-worker new state vectors into contiguous `next_buf` shared Metal buffer
         let t_ho = Instant::now();
-        let next_len = lvl_added as usize;
+        let next_len: usize = lvl_next_segs.iter().map(|v| v.len() / w).sum();
         if next_len > 0 {
-            ensure_frontier_buf(ctx, &mut next_buf, next_len, frontier_cap, w)?;
+            ensure_frontier_buf(ctx, &mut next_buf, next_len, w)?;
             copy_segments_parallel(
                 &lvl_next_segs,
                 next_buf.as_mut_slice::<u64>(next_len * w),
