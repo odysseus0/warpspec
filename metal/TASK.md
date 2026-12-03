@@ -1,4 +1,4 @@
-<!-- From odysseus0/systems memex/5_Projects/software-engineering/warpspec-metal.md, 2026-12-02. "The commit above" is f0aa021bbe061da37ab780f417198bc7b1ab6e9e (branch metal starts there). -->
+<!-- From odysseus0/systems memex/5_Projects/software-engineering/warpspec-metal.md. "The commit above" is f0aa021bbe061da37ab780f417198bc7b1ab6e9e (branch metal starts there). -->
 
 ## Task
 
@@ -204,11 +204,227 @@ Trace, CPU counters) lines up with them. Every structural hypothesis in
   growth it sees level by level, growing at the level barrier, and picks
   the device; the flags stay as overrides. A wrong hand size must never
   be the reason a run stops.
+- **Check the GPU copy of every model, not only the test models.** The
+  model code reaches the GPU through a translation, and the acceptance
+  test only exercises the constructs its models use, so a user's new
+  spec is the uncovered case. Two engine features close it, both
+  required in Phase 1. First, a per-function differential check when a
+  model is built: on random and structured states, compare the GPU's
+  successors, invariant results and fingerprints with the CPU's, action
+  by action, and refuse to run on any difference. Second, result
+  checking during the run (program checking, Blum and Kannan 1989): at
+  every level the CPU re-expands a random sample of the states the GPU
+  expanded and compares, which shared memory makes cheap. Report the
+  sample rate and its cost; a mismatch stops the run with the state.
+  Sample by coverage first, then at random: a translation error
+  belongs to a construct, not to a state, so the CPU re-checks the
+  first several executions of every action and every branch of the
+  translated code, however rare, before falling back to a random rate.
+  The engine reports any branch that never fired, since that branch was
+  never checked.
+  Budget (George, 2026-12-02: "the whole point is speeding things up"):
+  the default checks together cost under 5% of run time, measured per
+  score model and reported. Over budget, lower the random rate first;
+  the coverage-first part is fixed work and stays.
+  Measured 2026-12-02: computing per-level digests costs 1.5 to 5% of
+  a run, so digests are on in tests and in shadow mode and off by
+  default; the count assertions stay on.
+  One optional switch on top: a full shadow mode in which the CPU
+  re-checks every expansion, at about CPU speed, as a complete oracle
+  for a run whose answer matters.
+  The claim all of this backs: on any spec it accepts, the Metal engine
+  returns the same states, depths, verdicts and traces as the CPU path,
+  or stops with an error, and never differs quietly. What stays trusted
+  and is said so in `metal/DESIGN.md`: TLC, the upstream generator on
+  constructs outside the test models, Apple's compiler and GPU, and
+  64-bit fingerprints.
+  The CPU path is not a trusted base (George, 2026-12-02: "is it the
+  best oracle here?"). TLC is the oracle for meaning; the CPU path is a
+  checked stand-in, used because it shares the packed state and the
+  fingerprints and so compares bit for bit, level by level and during a
+  run. Its blind spot is the shared mistake (Knight and Leveson 1986):
+  a construct the generator mistranslates is wrong the same way on both
+  sides, and they agree. That is outside the Metal work, and it is the
+  largest risk on a user's new spec. Cheap cover, as a follow-up and an
+  upstream candidate: run TLC on the user's spec at a small
+  configuration and require exact agreement before the large run (TLC's
+  `-dump` allows comparing state sets, not only counts), with Apalache
+  as a possible third opinion.
+  Alongside it, cheap per-level assertions on the engine's own
+  bookkeeping, always on: inserts reported new equal the next level's
+  count, the level digest agrees whichever side computes it, a sampled
+  fingerprint appears in one level only, and buffer bounds hold.
+  Races are rare and timing-dependent, so the engine's own test also
+  runs each inner-test model several times and requires identical
+  per-level digests every time; one differing run is a failure, not a
+  flake.
+  GPU scheduling cannot be controlled or replayed, so deterministic
+  simulation of the real kernel is out. Get its benefit three ways: a
+  design with no GPU concurrency is deterministic by construction; the
+  Rust protocol runs under a deterministic scheduler with many simulated
+  lanes (shuttle, from AWS; not checked); and since the search is level
+  by level, the engine can save a failing level's input and replay that
+  level alone, thousands of times, to reproduce a rare race.
+  Later option, not Phase 1: translation validation (Pnueli, Siegel
+  and Singerman 1998; Alive2 for LLVM). The model functions are 64-bit
+  integer arithmetic with bounded loops, which bit-vector solvers
+  decide, so each translated function could be proved equal to its
+  Rust source for all inputs when the model is built.
+- **The filter may never drop a new state.** The design that won the
+  first comparison (GPU expands and filters read-only, CPU commits) has
+  one way to be silently wrong: the filter discards a candidate that is
+  not in the visited set, and the state is lost. So the filter reads
+  only a snapshot of completed levels, never slots the CPU is writing,
+  because Metal reads a 64-bit slot without atomicity and a torn read
+  can match by accident. The run-time sample also confirms that dropped
+  candidates are present in the visited set, the per-level count check
+  covers the total, and a filter that drops too much is one of the
+  mutants.
+  The invariant, to hold by structure and not by timing: no memory is
+  written by one side while the other can read it. Preferred means: the
+  visited set stays one logical set in two physical parts, a frozen
+  part from completed levels that the GPU reads and nobody writes, and
+  a live part for the current level that only the CPU touches, folded
+  into the frozen part at the level barrier (a database's immutable
+  files plus one in-memory table). Within-level duplicates then fall to
+  the CPU; the profile reports that share. Taking turns is the simpler
+  fallback. Enforce it twice: the frozen part is lent as a shared
+  read-only borrow for the length of the GPU work, so the compiler
+  rejects a CPU write, and the tests mark its pages read-only
+  (`mprotect`), so a stray write faults at once.
+  Found 2026-12-02: the first winning engine does overlap. The GPU
+  filters the next chunk against the table the CPU is inserting into,
+  and that overlap is part of its measured speed. A third means keeps
+  it: make the race harmless by construction. A slot goes once from
+  empty to its final key; derive the table key so that neither 32-bit
+  half is ever zero, and have the GPU read the two halves with Metal's
+  32-bit atomic loads, so a torn read always has a zero half and can
+  never equal a real key, and a stale read is only "empty". Accept
+  this means only with a model-checked argument over every interleaving
+  of the two half-writes and half-reads, a note on what the remap does
+  to key collisions, and the same mutants and run-time sample. Until
+  then the speed numbers rest on an unproved race.
+- **Thin kernels.** No tool checks Metal Shading Language, and the
+  kernels are the hottest and most concurrent code. So keep the logic
+  that can be wrong where it can be checked: write each concurrency
+  protocol once in Rust over an atomics trait that loom can model, and
+  make the Metal kernel a direct transcription of it, with a mutant at
+  every site. Kernels carry arithmetic and memory moves. A design whose
+  kernels need no atomics (sort and merge) is the easiest to trust, and
+  that counts in its favor in the bake-off.
+  This is a default, not a law. loom checks the Rust and not the
+  transcription, and it models a few CPU threads, so write the model
+  with relaxed ordering and count on the tests and the run-time sample
+  for the rest. A kernel shaped unlike any CPU protocol is admitted on
+  a measured win plus its own evidence of correctness.
+  The stronger move is a design that needs no protocol on the GPU:
+  sort and merge, partitions with one owner each, or atomics only on
+  the CPU side, where loom's model matches the hardware. Metal has no
+  published formal memory model and its lanes run in lockstep, so a
+  spin-wait that is fine on a CPU can hang a GPU. A design with GPU
+  atomics must beat the protocol-free ones by enough to pay for
+  correctness that only testing covers, and `metal/DESIGN.md` states
+  that cost.
+  None of this forbids a design (George, 2026-12-02, on the speed cost:
+  "this I'm very concerned"). Speed decides among designs that pass the
+  acceptance test. This rule only sets what evidence a design brings:
+  a GPU-native kernel with no CPU counterpart is tried like any other,
+  and pays with stress at tiny capacities, a mutant at every site and
+  the run-time sample instead of a loom model.
+- **Heat.** A laptop under sustained load throttles, which distorts
+  timings. Record the thermal pressure state (`pmset -g therm` or
+  `ProcessInfo.thermalState`) with every timing, and discard and rerun
+  a timing taken while throttled.
 - **Large buffers.** Size structures against this Mac's RAM. Buffers past
   4 GB need 64-bit indexing everywhere.
 - **Scope.** Safety checking, as on NVIDIA: invariants, deadlock,
   evaluation errors, and counterexample traces through the host's existing
   CPU replay. Liveness, the spill tier and remote runs stay as they are.
+
+### The verification argument: S ∧ W ⊨ R
+
+George, 2026-12-02: "explicitly write these down as SWR". The frame is
+Zave and Jackson's: the specification S of what the machine does,
+together with the domain knowledge W about the world it runs in, must
+entail the requirements R
+([map](../../2_Knowledge/pages/claims/verification-is-deduction-or-search.md)).
+The constraints above say how each item is built; this section is the
+argument they add up to. `metal/DESIGN.md` restates it with the evidence
+for each S item, and a claim with no evidence is listed as open.
+
+**R, what must hold for the user.**
+
+- R1. On any spec the engine accepts, it returns the same reachable
+  states, depths, verdicts and counterexample traces as the CPU path,
+  or it stops with a named error. It never differs quietly.
+- R2. On the models where TLC has been run, those results equal TLC's.
+- R3. The default checks cost under 5% of run time.
+- R4. It is never slower than the CPU path beyond dispatch overhead,
+  because the per-level choice can always pick the CPU, and it is
+  faster on the score set.
+
+R1 is conformance to the CPU path, not to TLA+. Whether the CPU path
+means what the TLA+ says on a new spec is the generator's requirement,
+upstream's, and covered here only as far as W2 and S7 go. Whether the
+spec says what its author meant is outside any checker.
+
+**S, what the engine and its tests do, each with the failure it makes
+loud.**
+
+- S1. Acceptance test, frozen at `accept-v1`: TLC's totals, depths and
+  verdicts and the CPU path's per-level digests on 239 models, error
+  paths, repeat runs with identical digests. Catches an engine that is
+  wrong on anything comparable. Status: built, green on the first
+  design by the agent's own run, not yet rerun independently.
+- S2. Mutation testing with no survivor, one mutant per synchronization
+  site and one filter that drops too much. Catches a test too weak for
+  this design. Status: not run.
+- S3. Build-time comparison per model: GPU and CPU functions compared on
+  states that drive every guard both ways; the translator refuses
+  constructs outside its subset. Catches a mistranslated construct
+  before the search starts. Status: fingerprint only; successors and
+  invariants not built.
+- S4. Run-time checking: the CPU re-checks the first executions of
+  every action and branch, then a random sample; counts per level;
+  dropped candidates confirmed present; branches that never fired are
+  reported. Catches mistranslation and lost or invented states on a
+  spec nobody tested. Status: not built.
+- S5. The one CPU and GPU race is harmless by construction: table keys
+  with no zero half, halves read with 32-bit atomic loads, argument
+  model-checked over every interleaving. No other GPU concurrency.
+  Catches a filter that drops a new state. Status: the race exists in
+  the first design; the construction and its model are not built.
+- S6. Optional full shadow mode: the CPU re-checks every expansion.
+  Turns R1 from sampled to complete for one run, at CPU speed. Status:
+  not built.
+- S7. Optional, follow-up: TLC on the user's spec at a small
+  configuration, exact agreement required. Reaches the generator on
+  the constructs this spec uses. Status: not built; upstream has a TLC
+  comparison to wire in.
+
+**W, what is assumed about the world and checked by nothing above.**
+
+- W1. TLC implements TLA+ correctly.
+- W2. The upstream generator and CPU path are right on constructs the
+  239 models do not exercise. S7 narrows this; nothing here removes it.
+- W3. Apple's Metal compiler and the GPU compute unsigned 64-bit
+  arithmetic as the emitted code says. S3 and S4 test this on every
+  run; nobody outside Apple can prove it.
+- W4. A torn 64-bit read on this hardware tears at the 32-bit boundary.
+  S5 removes the assumption by reading halves explicitly.
+- W5. No two distinct states share a 64-bit fingerprint in one run.
+  Probabilistic, the same risk TLC accepts; the key remap in S5 must
+  not make it measurably worse.
+- W6. The machine is healthy: no memory faults, and timings are not
+  taken while throttled.
+- W7. On the CPU an aligned 64-bit store is seen whole or not at all
+  by other CPU threads, and loom's memory model matches the CPU's.
+
+**Where the argument is thin, in order.** W2 on a new spec (largest,
+upstream's). S4's random sample against a translation error that
+depends on particular values in a branch already checked; a solver
+proof of each translation (later option above) closes that. W3, which
+can only ever be tested.
 
 ### Phase 0: build the acceptance test, then stop
 
@@ -380,6 +596,11 @@ same models.
 
 ### Phase 2: climb
 
+**Keep the certificate door open.** The engine must be able to write out
+the visited states with their breadth-first levels at the end of a run.
+No design that makes this impossible wins, since a later proved checker
+needs exactly that output.
+
 Each iteration takes one **candidate** against the **incumbent**, the best
 backend so far:
 
@@ -428,6 +649,58 @@ Stop when ten candidates in a row are reverted, when George says so, or at
 the kill bar: after fifteen iterations, a backend still slower than the CPU
 path on all cores of this Mac is reported as it stands, a negative result.
 
+### Bake-off: three forms for a proved generator
+
+George, 2026-12-02: "Might as well explore all three then? ... translator
+exists is very different from it is optimized as well right". A separate,
+time-boxed run. It starts after the Phase 1 follow-up (filter race and
+user-model checks) holds, and never shares the machine with a timing
+run. It does not change the engine.
+
+The question: which form lets fast successor code be **proved equal to
+a Veil action, automatically, at build time**. Method: set-based, as in
+Phase 1. Carry three forms on one model until measurement removes them.
+
+- **The model.** One Veil benchmark that Lace, warpspec and this engine
+  all accept, small enough to iterate on (Bakery unless it misfits).
+  Lace's proved successor function is the reference.
+- **The forms.** (1) Rust, carried into Lean by Aeneas. (2) MLIR integer
+  dialects, with meaning from Lean-MLIR (opencompl/lean-mlir). (3) the
+  WebAssembly integer slice, with meaning from an existing Lean
+  semantics (Talos or the 2026 conformance-tested one) or a small
+  definition of the slice checked against the official test suite.
+  Look before building: for each form, first establish what the
+  existing tool covers, and report a form as "tool does not cover our
+  slice" rather than building around it for days.
+- **The theorem, frozen before any proving.** For every reachable-shape
+  state `s`: decoding the packed successors of `encode s` gives exactly
+  the set Lace's successor function gives for `s`, no more and no fewer.
+  The stronger model writes it in Lean against Lace's definitions
+  before the run starts, in a file the proof attempts may import and not
+  edit, and George reads it once: it is the one place where a mistake
+  passes every check. The run does not write or revise it; if the
+  statement looks wrong or unprovable as written, stop and report. A proof counts only if
+  Lean accepts it with no `sorry`, no new axioms (`#print axioms` shows
+  only Lean's standard ones plus what `bv_decide` uses), and no edits to
+  the statement.
+- **Measure, per form.**
+  1. Does the proof close with a fixed tactic script and no per-model
+     hand work? Run it on a second model unchanged to tell. A form that
+     needs hand proof per model is out.
+  2. Build-time cost of the proof, in seconds.
+  3. CPU speed of the successor code, successors a second, against
+     warpspec's generated Rust for the same model.
+  4. GPU speed: the form's shader in this engine's existing filter
+     kernel, timed against the current translator's output. A path that
+     merely compiles is not a result.
+  5. What stays trusted: every tool and hand-written piece between the
+     Veil model and the running code that no proof covers.
+  6. State counts and per-level digests equal Lace's on the model.
+- **Report.** One table, the form you would carry forward and why, and
+  for each dropped form the measurement that dropped it. A plausible
+  outcome is a split, one form for the proof and CPU side and a tuned
+  Metal printer validated per model; say so if the numbers show it.
+
 ### Rules
 
 - Adopt before building (George, 2026-12-02: "find and leverage all the
@@ -452,6 +725,21 @@ path on all cores of this Mac is reported as it stands, a negative result.
   unfinished: the first Phase 1 run wrote its own sort and partition
   kernels without weighing MLX's, so that verdict is owed before more
   work lands on them.
+  The same run wrote a 1,700-line Rust to Metal Shading Language
+  translator on `syn`, rejecting rust-gpu and naga on stated reasons.
+  Owed for it: a verdict on CubeCL (Tracel; Metal support not checked),
+  numbers behind the rejection, a refusal on any construct outside its
+  subset, and tests on the integer cases where Rust and C++ differ
+  (overflow, shift width, signed division).
+  Phase 2 candidate line: the generator emits C-style model code that
+  both clang and the Metal compiler take, removing the translator and
+  giving a form every GPU platform accepts. What it must beat: safe Rust
+  has no undefined behavior, so the Rust model is a fully defined
+  reference copy to check the GPU copy against, and C is not; and
+  editing the generator's emit sites widens the fork from upstream.
+  For MLX, also measure linking it through its C interface (`mlx-c`,
+  `mlx-rs`; not checked) against adapting its kernel source, and find
+  out whether it can wrap the engine's own buffers without a copy.
 - The acceptance test is fixed after `accept-v1`. If a check seems wrong, stop and
   report the evidence; George re-tags.
 - Every model in the acceptance test runs in full. A skipped, filtered or timed-out check is
