@@ -4,7 +4,8 @@
 //! resolves needs no file: the context holds the inner modules defined before it, those of
 //! the modules it extends, and the inner modules of the files it extends. Any other name is
 //! looked up as `Name.tla` in the root file's directory, then in each library directory,
-//! then among the standard modules built into this crate. Failing those, SANY's
+//! then among the library's in-memory modules, then among the standard modules built into
+//! this crate. Failing those, SANY's
 //! `MonolithSpecExtractor` copies the module out of the root file itself, which is how TLC's
 //! trace-explorer files carry several modules after the root one. The files come back in
 //! the order SANY analyzes them in, dependencies first
@@ -57,14 +58,15 @@ const STANDARD_MODULES: &[(&str, &str)] = &[
     ),
 ];
 
-/// One parsed file
-#[derive(Debug)]
+/// One parsed file of a spec
+#[derive(Clone, Debug)]
 pub struct SourceFile {
     /// The outermost module's name, which is also the file's stem
     pub name: Rc<str>,
     /// The outermost module, shared with other checks when it is a standard module
     pub module: Rc<ast::Module>,
-    /// Whether it is one of the standard modules built into this crate
+    /// Whether it is one of the standard modules built into this crate, rather than a file or
+    /// one of the library's in-memory modules
     pub standard: bool,
 }
 
@@ -95,6 +97,10 @@ pub fn load(path: &Path, library: &Library) -> Result<Vec<SourceFile>, Vec<Diagn
             .chain(library.dirs().iter().cloned())
             .collect(),
         root_src: root_src.clone(),
+        modules: library
+            .modules()
+            .map(|(name, src)| (name.to_owned(), src.to_owned()))
+            .collect(),
         units: Vec::new(),
         by_name: HashMap::new(),
         mods: Vec::new(),
@@ -149,6 +155,8 @@ struct ModPtr {
 struct Spec {
     dirs: Vec<PathBuf>,
     root_src: String,
+    /// The library's in-memory modules
+    modules: Vec<(String, String)>,
     units: Vec<ParseUnit>,
     by_name: HashMap<Rc<str>, usize>,
     mods: Vec<ModPtr>,
@@ -213,8 +221,8 @@ impl Spec {
     }
 
     /// `findOrCreateParsedUnit` for a name no context resolves: the file `Name.tla` in the
-    /// root module's directory or a library directory, a standard module, or failing those
-    /// the module copied out of the root file
+    /// root module's directory or a library directory, a library module, a standard module,
+    /// or failing those the module copied out of the root file
     fn find_unit(&mut self, name: &str, importer: ModId) -> Result<usize, Diagnostic> {
         // SANY takes the first path that exists, so one it then cannot read (a directory, say)
         // is a missing module rather than a reason to try the standard modules
@@ -225,10 +233,17 @@ impl Spec {
             .find(|path| path.exists());
         let found = match local {
             Some(path) => read_source(&path).map(|src| (Cow::Owned(src), false)),
-            None => STANDARD_MODULES
+            None => self
+                .modules
                 .iter()
-                .find(|(standard, _)| *standard == name)
-                .map(|&(_, src)| (Cow::Borrowed(src), true))
+                .find(|(module, _)| module == name)
+                .map(|(_, src)| (Cow::Owned(src.clone()), false))
+                .or_else(|| {
+                    STANDARD_MODULES
+                        .iter()
+                        .find(|(standard, _)| *standard == name)
+                        .map(|&(_, src)| (Cow::Borrowed(src), true))
+                })
                 .or_else(|| {
                     extract_module(&self.root_src, name).map(|src| (Cow::Owned(src), false))
                 }),
