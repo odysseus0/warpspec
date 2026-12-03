@@ -79,6 +79,7 @@ struct MetalCpuSink<'a, P: Spec> {
     table: &'a FpTable,
     next_len: &'a AtomicU64,
     frontier_cap: u64,
+    reserved_rem: u64,
     next: Vec<P::St>,
     gen_all: u64,
     gen_in: u64,
@@ -93,6 +94,7 @@ impl<'a, P: Spec> MetalCpuSink<'a, P> {
             table,
             next_len,
             frontier_cap,
+            reserved_rem: 0,
             next: Vec::new(),
             gen_all: 0,
             gen_in: 0,
@@ -100,6 +102,24 @@ impl<'a, P: Spec> MetalCpuSink<'a, P> {
             err: 0,
             inv: 0,
         }
+    }
+
+    #[inline(always)]
+    fn reserve_frontier_slot(&mut self) -> bool {
+        if self.reserved_rem > 0 {
+            self.reserved_rem -= 1;
+            return true;
+        }
+        // Small frontiers reserve 1 slot at a time for exact enforcement; large frontiers
+        // reserve 1024-state chunks to avoid cross-core cache-line contention on next_len.
+        let batch = if self.frontier_cap < 65_536 { 1 } else { 1024 };
+        let base = self.next_len.fetch_add(batch, Ordering::Relaxed);
+        if base >= self.frontier_cap {
+            return false;
+        }
+        let avail = (self.frontier_cap - base).min(batch);
+        self.reserved_rem = avail - 1;
+        true
     }
 }
 
@@ -122,8 +142,7 @@ impl<P: Spec> GenSink<P::St> for MetalCpuSink<'_, P> {
                     self.err |= ERR_INVARIANT;
                     self.inv = first_failure(self.inv, c);
                 }
-                let k = self.next_len.fetch_add(1, Ordering::Relaxed);
-                if k < self.frontier_cap {
+                if self.reserve_frontier_slot() {
                     self.next.push(*s);
                 } else {
                     self.err |= ERR_FRONTIER_FULL;
@@ -238,7 +257,11 @@ pub fn bfs<P: Spec>(
         });
 
         let mut next = Vec::with_capacity(sinks.len());
-        let err = sinks.iter().fold(0u64, |a, s| a | s.err);
+        let level_added: u64 = sinks.iter().map(|s| s.added).sum();
+        let mut err = sinks.iter().fold(0u64, |a, s| a | s.err);
+        if level_added > frontier {
+            err |= ERR_FRONTIER_FULL;
+        }
         let inv = sinks.iter().fold(0u32, |a, s| first_failure(a, s.inv));
         check::<P>(err, inv)?;
 
