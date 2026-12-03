@@ -1356,6 +1356,7 @@ fn run_radix_part_bfs(
         }
         let ho_ms = t_ho.elapsed().as_secs_f64() * 1e3;
 
+        let level_width = cur_len as u64;
         tot.gen_all += lvl_ga;
         tot.gen_in += lvl_gi;
         tot.distinct += lvl_added;
@@ -1368,7 +1369,7 @@ fn run_radix_part_bfs(
             profiler.push(LevelProfile {
                 depth: depth_idx,
                 path: "radix-part",
-                width: tot.widest.min(cur_len as u64),
+                width: level_width,
                 generated_all: lvl_ga,
                 generated_in: lvl_gi,
                 dropped_filter: 0,
@@ -1812,6 +1813,7 @@ fn run_sort_merge_bfs(
         }
         let ho_ms = t_ho.elapsed().as_secs_f64() * 1e3;
 
+        let level_width = cur_len as u64;
         tot.gen_all += lvl_ga;
         tot.gen_in += lvl_gi;
         tot.distinct += lvl_added;
@@ -1824,7 +1826,7 @@ fn run_sort_merge_bfs(
             profiler.push(LevelProfile {
                 depth: depth_idx,
                 path: if cfg.gpu_sort { "sort-merge-gpu" } else { "sort-merge-cpu" },
-                width: tot.widest.min(cur_len as u64),
+                width: level_width,
                 generated_all: lvl_ga,
                 generated_in: lvl_gi,
                 dropped_filter: 0,

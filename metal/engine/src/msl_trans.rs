@@ -17,7 +17,7 @@ use syn::{
     Type, UnOp,
 };
 
-pub const MSL_TRANSLATOR_VERSION: &str = "msl-trans-v1.2";
+pub const MSL_TRANSLATOR_VERSION: &str = "msl-trans-v1.3";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TyKind {
@@ -1487,7 +1487,7 @@ kernel void metal_expand_bench_kernel(
             while (b != 0ULL) {{
                 uint32_t k = w * 64u + uint32_t(ctz(b));
                 b &= (b - 1ULL);
-                #define EMIT_SITE(fp, t, j) local_xor ^= (fp);
+                #define EMIT_SITE(fp, t, j) if (((j) & 1u) != 0u) {{ local_xor ^= (fp); }}
                 {slot_expand_body}
                 #undef EMIT_SITE
             }}
@@ -1538,6 +1538,22 @@ struct ExpandParams {{
     uint32_t _pad;
 }};
 
+/// SIMD-group coalesced reservation from a global 32-bit atomic counter.
+/// Safe inside arbitrarily divergent control flow (`simd_active_threads_mask` includes only
+/// the lanes currently executing this call). Reduces global atomic contention by up to 32x.
+static inline uint32_t ws_simd_reserve(device atomic_uint* counter, uint32_t simd_lane) {{
+    uint64_t mask = uint64_t(simd_active_threads_mask());
+    uint32_t count = uint32_t(popcount(mask));
+    uint32_t rank = uint32_t(popcount(mask & ((1ULL << simd_lane) - 1ULL)));
+    uint32_t leader = uint32_t(ctz(mask));
+    uint32_t base = 0u;
+    if (simd_lane == leader) {{
+        base = atomic_fetch_add_explicit(counter, count, memory_order_relaxed);
+    }}
+    base = simd_broadcast(base, ushort(leader));
+    return base + rank;
+}}
+
 kernel void metal_expand_emit_kernel(
     device const uint64_t* frontier [[buffer(0)]],
     device uint64_t* cand_fps [[buffer(1)]],
@@ -1572,13 +1588,16 @@ kernel void metal_expand_emit_kernel(
                     if (params.filter_mode != 0u && ro_table_contains(visited_table, params.table_cap, (fp))) {{ \
                         local_dropped_filt += uint64_t(j); \
                     }} else {{ \
-                        /* Emit once even if multiplicity j > 1 (j copies have identical fp and state; gen counts kept exact) */ \
-                        uint32_t pos = atomic_fetch_add_explicit(cand_len, 1u, memory_order_relaxed); \
-                        if (uint64_t(pos) < params.cand_cap) {{ \
-                            cand_fps[pos] = (fp); \
-                            ws_store_state(cand_states, uint64_t(pos), (t)); \
-                        }} else {{ \
+                        if (atomic_load_explicit(cand_len, memory_order_relaxed) >= uint32_t(params.cand_cap)) {{ \
                             local_err |= ERR_CAND_FULL; \
+                        }} else {{ \
+                            uint32_t pos = ws_simd_reserve(cand_len, simd_lane); \
+                            if (uint64_t(pos) < params.cand_cap) {{ \
+                                cand_fps[pos] = (fp); \
+                                ws_store_state(cand_states, uint64_t(pos), (t)); \
+                            }} else {{ \
+                                local_err |= ERR_CAND_FULL; \
+                            }} \
                         }} \
                     }}
                 {slot_expand_body}
