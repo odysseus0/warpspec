@@ -83,6 +83,26 @@ width, and a thin level may not be worth a GPU launch at all.
   engine: Veil models, the Lean stack the frontier is moving to (George,
   2026-12-02: "we are not locked into TLA+ ... we mostly need to redo the
   frontend"). Write the interface down in `metal/DESIGN.md`.
+- **Build time is part of the loop.** warpspec's runner cache is keyed on
+  the generated Rust together with the driver sources
+  (`docs/architecture.md`), so every change to the engine recompiles every
+  model. Measured on this Mac (2026-12-02, 16 threads, machine busy): a
+  CPU runner compiles in 5 to 7 s cold and 2 to 3 s after a driver edit,
+  so about 10 to 15 s for the inner test's five models. That is
+  affordable; shader compilation and new engine crates may change it. The
+  acceptance test prints build time apart from run time for every check.
+  Build the Metal engine split from the start, since it is new code and
+  the split costs nothing yet (George, 2026-12-02: "if it is cheap to do
+  then why not?"): compile each model once, keyed on its generated Rust
+  alone, behind the batch interface the language-neutral constraint
+  already asks for (expand a batch of states, fingerprint a batch);
+  compile the engine once per candidate; cache compiled Metal shaders by
+  their source. Leave upstream's CPU runner as it is, where the same
+  split would mean restructuring its hot loop. If building still passes a
+  third of the inner test, fix that before climbing. Cargo with that
+  split is enough: sccache cannot cache binaries or linked crates, Cargo's shared cache has not shipped, and Bazel or
+  Buck2 would add a second build to an upstream Cargo workspace for a
+  cache the split already gives (assessed 2026-12-02).
 - **Large buffers.** Size structures against this Mac's RAM. Buffers past
   4 GB need 64-bit indexing everywhere.
 - **Scope.** Safety checking, as on NVIDIA: invariants, deadlock,
@@ -262,6 +282,21 @@ polishes the design the climb started from.
 
 Rerun the mutation testing whenever the deduplication or the hand-overs
 within a level change, and at the end.
+
+**Several lines at once** (the island model of evolutionary search; George,
+2026-12-02: "evolutionary/pareto style ... to keep the diversity"). The
+climb may keep up to three lines alive, one per design that survived the
+bake-off, each a branch in its own worktree with its own incumbent,
+`LOG.tsv` and `NOTES.md`. Writing code and running correctness checks may
+overlap across lines; timing may not: this Mac has one GPU and one memory
+bus, so every scored timing runs alone, through one queue. All worktrees
+share one build cache.
+Every ten iterations, compare the lines on three measures: the score, the
+time on the largest model, and peak memory. A line that another line
+beats on all three is closed, with its last commit and the reason in
+`LOG.tsv`; an idea that worked in one line may be tried in another as an
+ordinary candidate. The first climb may run as one line; say in the
+report which it was.
 
 Stop when ten candidates in a row are reverted, when George says so, or at
 the kill bar: after fifteen iterations, a backend still slower than the CPU
