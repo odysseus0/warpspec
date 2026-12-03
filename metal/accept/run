@@ -153,7 +153,7 @@ def check_totals_and_digest(model: str, data: dict, ref_digest: dict):
             return (
                 False,
                 f"totals mismatch on {field}: got {got} want {want} "
-                f"(got {data.get('distinct')}/{data.get('generated_all')}/{data.get('depth']} "
+                f"(got {data.get('distinct')}/{data.get('generated_all')}/{data.get('depth')} "
                 f"want {ref_digest['distinct']}/{ref_digest['generated_all']}/{ref_digest['depth']})",
             )
 
