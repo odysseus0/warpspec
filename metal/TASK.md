@@ -758,7 +758,9 @@ bounds (model-based testing of the set, with seeds and capacities;
 differential testing against TLC and the CPU path, with models and sizes;
 mutation testing, with sites and survivors; model checking with loom and
 its bounds, or not done); the score set's times beside the CPU path's on
-this Mac and the published RTX 5090 times; the largest state graph run,
+this Mac and the published RTX 5090 times, each time as the median of
+at least three runs alternated with the CPU path, every run listed with
+its thermal state, never a best run; the largest state graph run,
 the memory it took, its time beside the CPU path's, and whether it is past
 what 32 GB of VRAM holds; and what is still clearly wrong or improvable.
 
