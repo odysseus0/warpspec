@@ -448,6 +448,10 @@ path on all cores of this Mac is reported as it stands, a negative result.
   to cache compiled GPU pipelines, so a rerun never recompiles a kernel
   (not checked); profile-guided optimization of the engine binary as a
   Phase 2 candidate.
+  A component built here whose lead above has no recorded verdict is
+  unfinished: the first Phase 1 run wrote its own sort and partition
+  kernels without weighing MLX's, so that verdict is owed before more
+  work lands on them.
 - The acceptance test is fixed after `accept-v1`. If a check seems wrong, stop and
   report the evidence; George re-tags.
 - Every model in the acceptance test runs in full. A skipped, filtered or timed-out check is
