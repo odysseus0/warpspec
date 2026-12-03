@@ -270,14 +270,6 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
     };
 
     let init_len = model.abi().init_len;
-    if init_len as u64 > frontier_cap {
-        bail!(
-            "checker error: frontier full (Init has {} states, frontier capacity is {})",
-            init_len,
-            frontier_cap
-        );
-    }
-
     let gpu_allowed = !matches!(cfg.strategy, Strategy::Cpu) && !cfg.inline;
     let ro_filter = !matches!(cfg.strategy, Strategy::GpuCpu);
 

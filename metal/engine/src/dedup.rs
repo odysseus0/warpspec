@@ -100,16 +100,15 @@ impl SharedFpTable {
         let mut i = slot_of_u128(fp, cap);
         for _ in 0..probes {
             let slot = unsafe { slots.get_unchecked(i as usize) };
-            let cur = slot.load(Ordering::Relaxed);
-            if cur == fp {
-                return 0;
-            }
+            let mut cur = slot.load(Ordering::Relaxed);
             if cur == 0 {
                 match slot.compare_exchange(0, fp, Ordering::Relaxed, Ordering::Relaxed) {
                     Ok(_) => return 1,
-                    Err(actual) if actual == fp => return 0,
-                    Err(_) => {}
+                    Err(actual) => cur = actual,
                 }
+            }
+            if cur == fp {
+                return 0;
             }
             i += 1;
             if i == cap {
