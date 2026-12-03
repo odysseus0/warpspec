@@ -171,6 +171,7 @@ impl Emitter {
         match expr {
             Expr::Paren(p) => self.infer_expr_ty(&p.expr),
             Expr::Group(g) => self.infer_expr_ty(&g.expr),
+            Expr::Macro(_) => TyKind::Bool,
             Expr::Lit(ExprLit { lit, .. }) => match lit {
                 Lit::Bool(_) => TyKind::Bool,
                 Lit::Int(li) => match li.suffix() {
@@ -620,7 +621,69 @@ impl Emitter {
                 });
                 Ok(format!("{}{{}}", ty.msl_name()))
             }
+            Expr::Macro(em) => {
+                let mname = em
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default();
+                if mname != "matches" {
+                    bail!("unsupported macro {mname}! in MSL translator");
+                }
+                let parser = |input: syn::parse::ParseStream| -> syn::Result<(Expr, Pat)> {
+                    let e: Expr = input.parse()?;
+                    let _comma: syn::Token![,] = input.parse()?;
+                    let p: Pat = Pat::parse_multi(input)?;
+                    Ok((e, p))
+                };
+                let (scrut_expr, pat) = syn::parse::Parser::parse2(parser, em.mac.tokens.clone())
+                    .map_err(|e| eyre!("parsing matches!(...) macro: {e}"))?;
+                let sty = self.infer_expr_ty(&scrut_expr);
+                let sv = self.emit_expr(&scrut_expr, None)?;
+                self.emit_pat_match(&sv, sty, &pat)
+            }
             other => bail!("unsupported expression in MSL translator: {:?}", std::mem::discriminant(other)),
+        }
+    }
+
+    fn emit_pat_match(&mut self, sv: &str, sty: TyKind, pat: &Pat) -> Result<String> {
+        match pat {
+            Pat::Wild(_) => Ok("true".into()),
+            Pat::Lit(pl) => {
+                let lv = self.emit_lit(&pl.lit, Some(sty))?;
+                Ok(format!("(({sv}) == ({lv}))"))
+            }
+            Pat::Or(po) => {
+                let mut parts = Vec::with_capacity(po.cases.len());
+                for c in &po.cases {
+                    parts.push(self.emit_pat_match(sv, sty, c)?);
+                }
+                Ok(format!("({})", parts.join(" || ")))
+            }
+            Pat::Range(pr) => {
+                let lo = match &pr.start {
+                    Some(e) => Some(self.emit_expr(e, Some(sty))?),
+                    None => None,
+                };
+                let hi = match &pr.end {
+                    Some(e) => Some(self.emit_expr(e, Some(sty))?),
+                    None => None,
+                };
+                let hi_op = match pr.limits {
+                    syn::RangeLimits::Closed(_) => "<=",
+                    syn::RangeLimits::HalfOpen(_) => "<",
+                };
+                match (lo, hi) {
+                    (Some(l), Some(h)) => Ok(format!("((({sv}) >= ({l})) && (({sv}) {hi_op} ({h})))")),
+                    (Some(l), None) => Ok(format!("(({sv}) >= ({l}))")),
+                    (None, Some(h)) => Ok(format!("(({sv}) {hi_op} ({h}))")),
+                    (None, None) => Ok("true".into()),
+                }
+            }
+            Pat::Paren(pp) => self.emit_pat_match(sv, sty, &pp.pat),
+            other => bail!("unsupported pattern in matches!: {:?}", std::mem::discriminant(other)),
         }
     }
 
