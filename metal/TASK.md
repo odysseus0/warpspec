@@ -55,6 +55,89 @@ machine. Where the time goes decides what the GPU should take, so measure
 before designing (Phase 1). Levels also vary by orders of magnitude in
 width, and a thin level may not be worth a GPU launch at all.
 
+### What shared memory opens
+
+Hypotheses to test, not a plan (George, 2026-12-02: unified memory "is the
+design space we need to think the hardest from first principles about").
+Each follows from one fact: any byte is reachable by the CPU cores and the
+GPU at the same cost, so work can be placed by what it is, per step, per
+level and per moment.
+
+- **Place each step where its hardware is.** Expanding and fingerprinting
+  are arithmetic, the GPU's strength. An exact insert needs a 64-bit
+  compare-and-swap, which only the CPU has. So the GPU can write
+  candidates (fingerprint and state) into a shared buffer and the CPU
+  cores insert them, with no copy between.
+- **Overlap instead of alternating.** A discrete design runs expand, then
+  deduplicate. Here both sides can run at once: the CPU deduplicates
+  chunk *i* while the GPU expands chunk *i*+1 of the same level. The
+  level boundary stays; inside a level the two form a pipeline.
+- **Remove duplicates early and cheaply.** Most generated states are
+  duplicates (generated is several times distinct in the corpus). A
+  duplicate dropped before the exact table saves a random memory access.
+  Exact options on the GPU: deduplicate within a batch by sorting or a
+  small local table. Measure the duplicate share per level first.
+- **Turn random access into sequential.** The job is an exact membership
+  test, not a hash table; the table is one way to answer it, and a hash
+  spreads keys on purpose, so every lookup misses the cache. The
+  alternatives have a literature. *Delayed duplicate detection* (Stern and
+  Dill's disk Murphi, 1998; Korf, 2003): collect a level's candidates,
+  sort them, and merge against a sorted visited set, all streaming, with
+  no atomics; memory beyond the cache now stands where their disk stood.
+  Its cost is rereading the visited set every level, which
+  *log-structured runs* (the LSM-tree) cut by keeping a few sorted runs of
+  growing size. *Radix-partitioned hashing* (from database hash joins:
+  Manegold, Boncz and Kersten) keeps a table but partitions candidates by
+  the high bits of the fingerprint (the GPU can scatter them) so each
+  partition's slice of the table fits in cache and one CPU thread owns it.
+  Which wins depends on level widths, the duplicate share and depth:
+  estimate each from the measurements before building.
+- **Use what is known before and during a run.** Before: the packed state
+  size, the largest successor count and symmetry are exact at compile
+  time; reachable counts, level widths and the duplicate share are not,
+  short of running the check. A state that packs into few enough bits
+  for one bit per possible state to fit in RAM needs no hashing at all,
+  only a bitmap. During: widths and the duplicate share change smoothly,
+  so the last levels forecast the next. Across runs: a model checked on
+  every change repeats, so the last run's per-level rows forecast this
+  one (profile-guided optimization); a smaller instance of the same spec
+  previews the shape in seconds.
+- **Place each level by its width.** A thin level runs on the CPU cores
+  with no launch; a wide one goes to the GPU. Find the crossover from the
+  measured launch cost.
+- **A read-only GPU filter in front of CPU inserts.** The GPU probes the
+  visited set without writing and drops what is certainly there; the CPU
+  commits only the survivors. It needs no GPU atomics. A stale or torn
+  read may only ever say "not found", never "found": compare the whole
+  key, and treat any doubt as a survivor.
+- **Speculate only when a side would idle.** The GPU may expand candidates
+  the CPU has not yet confirmed as new and discard the work if they turn
+  out to be duplicates. With most candidates duplicates this wastes more
+  than it saves, unless the GPU is otherwise waiting.
+- **Mind the two kinds of core.** Performance and efficiency cores differ
+  severalfold; a table shared across both is paced by the slow ones.
+
+**The shape to aim at is a database's** (George, 2026-12-02: "we should
+just take the database lesson"). The spec and its bounds are the query;
+the visited set is the storage layer, in one form; the deduplication
+designs are operators over it, interchangeable like join methods; the
+per-level choice is the optimizer, fed by compile-time facts, the run so
+far and the last run's profile; the per-level profile is EXPLAIN; the
+overrides are hints. Whatever plan runs, the answer is the same. Two
+lessons databases paid for apply: optimizers fail on estimates, so decide
+from the exact counts each level hands over (adaptive query execution)
+and use compile-time facts only for per-state machinery; and pinned hints
+go stale, so the profile says when an override overrules the choice the
+engine would have made.
+
+**Build the profiler first.** None of this can be chosen by guessing. The
+backend prints, behind a flag, one row per level: its width, candidates
+generated, duplicates dropped at each stage, and the time in each step on
+each side (expand, hand-over, deduplicate, launch and wait). Add
+`os_signpost` intervals for the same steps so Instruments (Metal System
+Trace, CPU counters) lines up with them. Every structural hypothesis in
+`LOG.tsv` cites the rows that motivated it.
+
 ### Constraints to design around
 
 - **Atomics.** Metal's 32-bit atomics have the full set, including a weak
@@ -103,6 +186,18 @@ width, and a thin level may not be worth a GPU launch at all.
   split is enough: sccache cannot cache binaries or linked crates, Cargo's shared cache has not shipped, and Bazel or
   Buck2 would add a second build to an upstream Cargo workspace for a
   cache the split already gives (assessed 2026-12-02).
+- **What the user touches** (George, 2026-12-02: "limit the search space
+  as much as possible for the user without taking the power away"). Every
+  strategy gives the same exact result, so none is the user's to choose.
+  The contract is one command with no new required flag, `warpspec check
+  Spec.tla`, with selection automatic. Above it sit three optional
+  layers (progressive disclosure): the per-level profile as the
+  explanation of what was chosen and why, with an early warning when
+  growth says the run will not fit in memory; overrides that force a
+  design or cap memory, for experts and for this task's own prototypes
+  and tests, never needed for a correct or fast run; and the engine
+  interface for front ends. The user's own controls stay where they are:
+  the model's bounds in its config, and a memory and time budget.
 - **Large buffers.** Size structures against this Mac's RAM. Buffers past
   4 GB need 64-bit indexing everywhere.
 - **Scope.** Safety checking, as on NVIDIA: invariants, deadlock,
@@ -219,10 +314,35 @@ tagged `accept-v1`, and you have stopped for George.
    CPU cores and from the GPU; the cost of one GPU launch; the
    distribution of level widths. These numbers bound every design.
 2. **Bake off at least three structurally different designs**, each built
-   only far enough to pass the inner test's run of one model and be timed:
-   one with the whole level on the GPU; one that splits a level between
-   GPU and CPU over shared buffers; one built on sorting or partitioning
-   instead of a concurrent table; and any other the measurements suggest.
+   only far enough to pass the inner test's run of one model and be timed.
+   The three to build, in this order, with the priors behind the order
+   (reasoned 2026-12-02, not measured; overturn them with numbers):
+   - *GPU generates, CPU inserts*, then with a read-only GPU filter in
+     front. The simplest correct design, since the CPU has the 64-bit
+     compare-and-swap, and the first correct backend to have. With
+     prefetching, sixteen cores can keep enough lookups in flight to
+     approach the memory bus's limit, so the GPU is not needed for
+     lookups, only to remove duplicates before them.
+   - *Radix-partitioned table.* The expected winner on large models: the
+     same lookups, landing in cache. More machinery (partition buffers,
+     uneven partitions).
+   - *Sort and merge* (delayed duplicate detection, with sorted runs).
+     Needs no atomics and suits a GPU sort; expected to win on wide,
+     shallow models and lose on deep ones.
+   An all-GPU table built from 32-bit atomics, the direct translation of
+   the NVIDIA engine, is optional: it has the hardest correctness
+   argument and uses nothing this machine adds. Build it only as a
+   baseline, or if the measurements say the GPU's lookups are cheaper
+   than the CPU's. Speculative expansion comes last, if a side idles.
+   The finished engine may choose per level by its width (thin levels on
+   the CPU, wide ones on the winning design) but keeps at most two
+   deduplication paths, because every path multiplies the mutation
+   testing. Both paths write one form of visited set (a table, or sorted
+   runs): switching the form mid-run costs a pass over everything found
+   so far. The precedent for choosing per level is direction-optimizing
+   breadth-first search (Beamer, 2012).
+   As a ceiling for every table design: the memory bus's bytes per second
+   divided by one cache line per lookup; compare each prototype with it.
 3. **Write `metal/DESIGN.md`**: the measurements, each prototype's time
    and where it went, the design chosen and why, and the measurement that
    would change the choice.
@@ -304,6 +424,21 @@ path on all cores of this Mac is reported as it stands, a negative result.
 
 ### Rules
 
+- Adopt before building (George, 2026-12-02: "find and leverage all the
+  available high quality toolings before rebuilding the wheels"). Before
+  writing a component, look for a maintained tool or library that does the
+  job, and record in `metal/DESIGN.md`, per component, what was found,
+  what was used, and why anything was built instead. Leads to evaluate,
+  checked 2026-12-02 only as far as noted: `objc2-metal` for Metal from
+  Rust (`metal-rs` is deprecated in its favor); rust-gpu to SPIR-V, then
+  naga or SPIRV-Cross to Metal Shading Language, for the generated Rust
+  (wgpu itself hides Metal's 64-bit atomics and shared buffers, so it is
+  unlikely to fit as the host); Metal's `MTLCounterSampleBuffer`,
+  Instruments through `xctrace` and `os_signpost` for profiling;
+  `cargo-mutants` for the Rust side of mutation testing; loom and
+  proptest; published GPU sort, scan and partition kernels (MLX's Metal
+  kernels, Metal Performance Shaders; not checked) and the hashing schemes
+  of GPUexplore 3.0 for the deduplication designs.
 - The acceptance test is fixed after `accept-v1`. If a check seems wrong, stop and
   report the evidence; George re-tags.
 - Every model in the acceptance test runs in full. A skipped, filtered or timed-out check is
