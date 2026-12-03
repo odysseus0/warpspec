@@ -1,0 +1,1 @@
+{"trace":[{"action":"Initial predicate","state":1,"tla":{"x":"0"},"vars":{"x":0}},{"action":"Next","slot":1,"state":2,"tla":{"x":"2"},"vars":{"x":2}}],"violation":{"kind":"invariant","name":"A"}}

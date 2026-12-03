@@ -1,0 +1,67 @@
+[
+  {
+    "family": "EWD998",
+    "model": "ewd998_n3",
+    "distinct": 1520618,
+    "generated_all": 11238019,
+    "depth": 59,
+    "widest_level": 107468,
+    "state_words": 1,
+    "symmetry": false,
+    "slots": 4194304,
+    "frontier": 262144,
+    "source": "results/tlc/ewd998-n3-w8.log"
+  },
+  {
+    "family": "LamportMutex",
+    "model": "lm_c10",
+    "distinct": 6859761,
+    "generated_all": 25165148,
+    "depth": 89,
+    "widest_level": 266901,
+    "state_words": 4,
+    "symmetry": false,
+    "slots": 16777216,
+    "frontier": 1048576,
+    "source": "results/tlc/lm-c10-w8.log"
+  },
+  {
+    "family": "PaxosCommit",
+    "model": "pc_a4",
+    "distinct": 21180165,
+    "generated_all": 299056063,
+    "depth": 34,
+    "widest_level": 2573149,
+    "state_words": 4,
+    "symmetry": false,
+    "slots": 67108864,
+    "frontier": 8388608,
+    "source": "results/tlc/pc-a4-w24.log"
+  },
+  {
+    "family": "KeyValueStore",
+    "model": "kvs_medium",
+    "distinct": 17220672,
+    "generated_all": 365609473,
+    "depth": 22,
+    "widest_level": 3861460,
+    "state_words": 1,
+    "symmetry": true,
+    "slots": 33554432,
+    "frontier": 8388608,
+    "source": "results/tlc/kvs-safety-medium-w1.log"
+  },
+  {
+    "family": "KeyValueStore",
+    "model": "kvs_medium_nosym",
+    "distinct": 34433280,
+    "generated_all": 731042817,
+    "depth": 22,
+    "widest_level": 7722029,
+    "state_words": 1,
+    "symmetry": false,
+    "slots": 67108864,
+    "frontier": 16777216,
+    "source": "results/tlc/kvs-safety-medium-nosym-w1.log"
+  }
+]

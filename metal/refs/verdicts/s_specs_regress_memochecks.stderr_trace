@@ -1,0 +1,8 @@
+Error: Evaluating invariant Inv failed.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+x = 2
+
+State 2: <Next>
+x = 0
+

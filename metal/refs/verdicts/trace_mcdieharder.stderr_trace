@@ -1,0 +1,23 @@
+Error: Invariant NotSolved is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+contents = [j1 |-> 0, j2 |-> 0]
+
+State 2: <FillJug("j2")>
+contents = [j1 |-> 0, j2 |-> 5]
+
+State 3: <JugToJug("j2","j1")>
+contents = [j1 |-> 3, j2 |-> 2]
+
+State 4: <EmptyJug("j1")>
+contents = [j1 |-> 0, j2 |-> 2]
+
+State 5: <JugToJug("j2","j1")>
+contents = [j1 |-> 2, j2 |-> 0]
+
+State 6: <FillJug("j2")>
+contents = [j1 |-> 2, j2 |-> 5]
+
+State 7: <JugToJug("j2","j1")>
+contents = [j1 |-> 3, j2 |-> 4]
+

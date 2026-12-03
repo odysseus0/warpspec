@@ -1,0 +1,14 @@
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ str = "say \"hi\"\n\\"
+/\ fn = ("node-1" :> 0 @@ "ok" :> 0)
+/\ sub = {{}, {a}}
+/\ big = {1}
+
+State 2: <Next>
+/\ str = "say \"hi\"\n\\"
+/\ fn = ("node-1" :> 0 @@ "ok" :> 0)
+/\ sub = {{}, {a}}
+/\ big = {1, 70}
+

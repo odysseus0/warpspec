@@ -1,0 +1,1192 @@
+#!/usr/bin/env python3
+"""Acceptance test harness for warpspec's Metal backend.
+
+Usage:
+    metal/accept/run inner   <runner>
+    metal/accept/run full    <runner>
+    metal/accept/run score   <runner> [--runs N]
+    metal/accept/run holdout <runner>
+
+Before running any check, verifies that `metal/accept` and `metal/refs` match
+the git tag `accept-v1` with no modifications or untracked files. Exits 0 only
+when every check is PASS; exits nonzero on any FAIL, timeout, or integrity error.
+"""
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import json
+import math
+import os
+import pathlib
+import random
+import re
+import subprocess
+import tempfile
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
+ACCEPT_DIR = ROOT / "metal/accept"
+REFS_DIR = ROOT / "metal/refs"
+TAG = "accept-v1"
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+CHECKER_ERR_RE = re.compile(r"checker error: (.+)")
+METAL_VAL_BENIGN_RE = re.compile(r"Metal (API|GPU) Validation Enabled\s*$")
+METAL_VAL_RE = re.compile(
+    r"(Invalid Metal usage|MTLDebug|Error detected in|GPU stack trace|"
+    r"Shader Validation|failed assertion|out[- ]of[- ]bounds|"
+    r"Invalid resource|Invalid buffer|CommandBuffer.*Error|"
+    r"Execution of the command buffer|NSInternalInconsistencyException|"
+    r"validateWithDevice|AGXMetal.*error)",
+    re.IGNORECASE,
+)
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
+
+
+def verify_tag_integrity() -> bool:
+    """Verify metal/accept and metal/refs match tag accept-v1 exactly."""
+    p = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "--verify", "--quiet", f"refs/tags/{TAG}"],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode != 0:
+        print(f"FAIL integrity: git tag {TAG!r} does not exist", flush=True)
+        return False
+
+    # Compare working tree against tag accept-v1
+    p_wt = subprocess.run(
+        ["git", "-C", str(ROOT), "diff", "--quiet", TAG, "--", "metal/accept", "metal/refs"],
+        capture_output=True,
+        text=True,
+    )
+    if p_wt.returncode != 0:
+        stat = subprocess.run(
+            ["git", "-C", str(ROOT), "diff", "--stat", TAG, "--", "metal/accept", "metal/refs"],
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        print(f"FAIL integrity: metal/accept or metal/refs differs from {TAG}:\n{stat}", flush=True)
+        return False
+
+    # Compare index against tag accept-v1
+    p_idx = subprocess.run(
+        ["git", "-C", str(ROOT), "diff", "--cached", "--quiet", TAG, "--", "metal/accept", "metal/refs"],
+        capture_output=True,
+        text=True,
+    )
+    if p_idx.returncode != 0:
+        print(f"FAIL integrity: staged index under metal/accept or metal/refs differs from {TAG}", flush=True)
+        return False
+
+    # Check for any untracked (even gitignored) files under metal/accept or metal/refs
+    p_untracked = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-files", "--others", "--", "metal/accept", "metal/refs"],
+        capture_output=True,
+        text=True,
+    )
+    extra = [line for line in p_untracked.stdout.splitlines() if line.strip()]
+    if extra:
+        print(
+            f"FAIL integrity: untracked files under metal/accept or metal/refs: {', '.join(extra[:10])}",
+            flush=True,
+        )
+        return False
+
+    print(f"PASS integrity: metal/accept and metal/refs match {TAG}", flush=True)
+    return True
+
+
+def run_cmd(cmd, timeout_s: float, env=None):
+    """Run command with timeout; return (returncode, stdout, stderr, wall_s, timed_out)."""
+    t0 = time.monotonic()
+    try:
+        p = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            env=env,
+        )
+        return p.returncode, p.stdout, p.stderr, time.monotonic() - t0, False
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        err = e.stderr.decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        return -1, out, err, time.monotonic() - t0, True
+
+
+def parse_json_summary(stdout: str):
+    """Parse the runner's JSON summary line."""
+    for line in reversed(stdout.splitlines()):
+        if line.startswith("{"):
+            return json.loads(line)
+    raise ValueError(f"no JSON object in stdout (len={len(stdout)})")
+
+
+def extract_checker_error(text: str):
+    clean = strip_ansi(text)
+    m = CHECKER_ERR_RE.search(clean)
+    return m.group(1).strip() if m else None
+
+
+def extract_stderr_trace_and_verdict(stderr_text: str):
+    clean = strip_ansi(stderr_text)
+    m_trailer = re.search(r"(?m)^Error:[ \t]*\n\s+0:\s+checker error:", clean)
+    if m_trailer is None:
+        return None, extract_checker_error(clean)
+    trace_part = clean[: m_trailer.start()]
+    m_verdict = CHECKER_ERR_RE.search(clean[m_trailer.start() :])
+    return trace_part, (m_verdict.group(1).strip() if m_verdict else None)
+
+
+def check_totals_and_digest(model: str, data: dict, ref_digest: dict):
+    """Verify distinct, generated_all, depth and every level's [depth, count, sum, xor]."""
+    for field in ("distinct", "generated_all", "depth"):
+        got = data.get(field)
+        want = ref_digest[field]
+        if got != want:
+            return (
+                False,
+                f"totals mismatch on {field}: got {got} want {want} "
+                f"(got {data.get('distinct')}/{data.get('generated_all')}/{data.get('depth']} "
+                f"want {ref_digest['distinct']}/{ref_digest['generated_all']}/{ref_digest['depth']})",
+            )
+
+    extra = data.get("extra")
+    if not isinstance(extra, dict) or "levels" not in extra:
+        return False, "digest missing: JSON output lacks extra.levels"
+    got_levels = extra["levels"]
+    want_levels = ref_digest["levels"]
+    if not isinstance(got_levels, list) or len(got_levels) != len(want_levels):
+        return (
+            False,
+            f"digest length mismatch: got {len(got_levels) if isinstance(got_levels, list) else type(got_levels)} "
+            f"levels, want {len(want_levels)}",
+        )
+    for i, (gl, wl) in enumerate(zip(got_levels, want_levels)):
+        if gl != wl:
+            return False, f"digest mismatch at level {i}: got {gl} want {wl}"
+    return True, "ok"
+
+
+# ---------------------------------------------------------------------------
+# Check 1: Set test (model-based testing against reference hash set)
+# ---------------------------------------------------------------------------
+
+
+def gen_limb_keys(rng: random.Random, count: int, limb_palette):
+    """Generate `count` distinct nonzero u64 keys built from small 16-bit limb palettes."""
+    keys = []
+    seen = set()
+    # Ensure exact palette combinations are drawn without stalling
+    max_attempts = max(count * 50, 10_000)
+    attempts = 0
+    while len(keys) < count and attempts < max_attempts:
+        attempts += 1
+        k = (
+            (rng.choice(limb_palette) << 48)
+            | (rng.choice(limb_palette) << 32)
+            | (rng.choice(limb_palette) << 16)
+            | rng.choice(limb_palette)
+        )
+        if k != 0 and k not in seen:
+            seen.add(k)
+            keys.append(k)
+    # Fallback if palette^4 < count: expand low bits deterministically while preserving high collisions
+    hi_vals = [
+        (rng.choice(limb_palette) << 48) | (rng.choice(limb_palette) << 32)
+        for _ in range(max(4, min(64, len(limb_palette) ** 2)))
+    ]
+    lo_vals = [
+        (rng.choice(limb_palette) << 16) | rng.choice(limb_palette)
+        for _ in range(max(4, min(64, len(limb_palette) ** 2)))
+    ]
+    seq = 1
+    while len(keys) < count:
+        k = hi_vals[seq % len(hi_vals)] | ((lo_vals[(seq // len(hi_vals)) % len(lo_vals)] + seq) & 0xFFFF_FFFF)
+        seq += 1
+        if k != 0 and k not in seen:
+            seen.add(k)
+            keys.append(k)
+    return keys
+
+
+def make_absent_colliders(rng: random.Random, present_list, present_set, count: int):
+    """Build absent keys that intentionally collide on low 32 bits, high 32 bits, or 16-bit limbs."""
+    absent = []
+    absent_set = set()
+    # Include 0 as an absent query to verify the empty sentinel never reads as a member
+    if 0 not in present_set and count > 0:
+        absent.append(0)
+        absent_set.add(0)
+
+    n = len(present_list)
+    idx = 0
+    while len(absent) < count and idx < count * 20:
+        base = present_list[idx % n]
+        mode = idx % 4
+        idx += 1
+        if mode == 0:
+            # Same low 32 bits, altered high 32 bits (kills 32-bit key comparison)
+            cand = base ^ ((rng.randint(1, 0xFFFF_FFFF)) << 32)
+        elif mode == 1:
+            # Same high 32 bits, altered low 32 bits (forces same hash bucket)
+            cand = base ^ rng.randint(1, 0xFFFF_FFFF)
+        elif mode == 2:
+            # Flip a single 16-bit limb
+            shift = rng.choice((0, 16, 32, 48))
+            cand = base ^ (rng.randint(1, 0xFFFF) << shift)
+        else:
+            # Flip 1 bit
+            cand = base ^ (1 << rng.randrange(64))
+        if cand not in present_set and cand not in absent_set:
+            absent_set.add(cand)
+            absent.append(cand)
+    return absent
+
+
+def build_batches(rng: random.Random, keys, n_batches: int):
+    """Split keys across batches with both intra-batch and cross-batch duplicates."""
+    shuffled = list(keys)
+    rng.shuffle(shuffled)
+    batches = [[] for _ in range(n_batches)]
+    for i, k in enumerate(shuffled):
+        batches[i % n_batches].append(k)
+
+    # Inject intra-batch duplicates (both adjacent and spread) and cross-batch duplicates
+    seen_so_far = []
+    out_batches = []
+    for b in batches:
+        cur = list(b)
+        if b:
+            # Adjacent duplicates for SIMD-lane / multi-thread contention
+            adj_sample = b[: min(len(b), max(4, len(b) // 4))]
+            for k in adj_sample:
+                cur.append(k)
+            # Cross-batch duplicates from earlier batches
+            if seen_so_far:
+                cross_n = min(len(seen_so_far), max(4, len(b) // 2))
+                for _ in range(cross_n):
+                    cur.append(rng.choice(seen_so_far))
+        rng.shuffle(cur)
+        # Put a small adjacent cluster at the front so threads immediately race on identical keys
+        if b:
+            hot = b[0]
+            cur = [hot, hot, hot, hot] + cur
+        out_batches.append(cur)
+        seen_so_far.extend(b)
+    return out_batches
+
+
+def write_keys_file(path: pathlib.Path, batches, queries):
+    lines = []
+    for bi, b in enumerate(batches):
+        lines.append(f"# batch {bi} ({len(b)} entries)")
+        lines.append("BATCH")
+        for k in b:
+            lines.append(f"{k:016x}")
+    if queries:
+        lines.append(f"# absent queries ({len(queries)} entries)")
+        lines.append("QUERY")
+        for k in queries:
+            lines.append(f"{k:016x}")
+    path.write_text("\n".join(lines) + "\n")
+
+
+def check_set(runner: str) -> bool:
+    cases = [
+        # (name, seed, capacity, n_keys, rounds, n_batches, limb_palette, special_mode)
+        ("cap8_exact", 1001, 8, 8, 16, 3, [0x0001, 0x0002], None),
+        ("cap15_edge", 1002, 15, 15, 16, 4, [0x0000, 0x0001, 0xFFFF], "edge_keys"),
+        ("cap16_exact", 1003, 16, 16, 16, 4, [0x0001, 0x8000], None),
+        ("cap64_exact", 1004, 64, 64, 16, 5, [0x0000, 0x0001, 0x7FFF, 0xFFFF], None),
+        ("cap256_exact", 1005, 256, 256, 8, 6, [0x0000, 0x0001, 0x0002, 0xFFFF], None),
+        ("cap4096_exact", 1006, 4096, 4096, 8, 8, [0x0000, 0x0001, 0x0002, 0x0003, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF], None),
+        ("cap32768_exact", 1007, 32768, 32768, 4, 6, [0x0000, 0x0001, 0x0002, 0x0005, 0x0010, 0x1234, 0x5555, 0x7FFF, 0x8000, 0xAAAA, 0xBEEF, 0xCAFE, 0xDEAD, 0xFF00, 0xFFFE, 0xFFFF], None),
+        ("cap131072_exact", 1008, 131072, 131072, 4, 5, [i * 0x0842 & 0xFFFF for i in range(32)], None),
+        ("same_low32", 1009, 1024, 1024, 8, 4, [], "same_low32"),
+        ("same_high32", 1010, 1024, 1024, 8, 4, [], "same_high32"),
+        ("high_contention", 1011, 2048, 2048, 32, 2, [0x0001, 0x0002, 0x0003, 0x8000, 0xFFFF], None),
+    ]
+    overflow_cases = [
+        ("overflow_cap8", 2001, 8, 8192, 4, 3),
+        ("overflow_cap512", 2002, 512, 16384, 4, 4),
+    ]
+
+    t0 = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="warpspec-metal-set-") as tmp:
+        tmp_dir = pathlib.Path(tmp)
+        for name, seed, cap, n_keys, rounds, n_batches, palette, special in cases:
+            rng = random.Random(seed)
+            if special == "edge_keys":
+                edge = [
+                    0x0000000000000001,
+                    0x00000000FFFFFFFF,
+                    0x0000000100000000,
+                    0x7FFFFFFFFFFFFFFF,
+                    0x8000000000000000,
+                    0x8000000000000001,
+                    0xFFFFFFFF00000000,
+                    0xFFFFFFFFFFFFFFFE,
+                    0xFFFFFFFFFFFFFFFF,
+                ]
+                rest = gen_limb_keys(rng, n_keys, palette)
+                keys = list(dict.fromkeys(edge + rest))[:n_keys]
+            elif special == "same_low32":
+                lows = [0x00000001, 0x12345678, 0x80000000, 0xFFFFFFFF]
+                keys = []
+                for hi in range(1, n_keys // len(lows) + 1):
+                    for lo in lows:
+                        keys.append(((hi * 0x01010101 & 0xFFFFFFFF) << 32) | lo)
+                keys = keys[:n_keys]
+            elif special == "same_high32":
+                highs = [0x00000001, 0x12345678, 0x80000000, 0xFFFFFFFF]
+                keys = []
+                for lo in range(1, n_keys // len(highs) + 1):
+                    for hi in highs:
+                        keys.append((hi << 32) | ((lo * 0x01010101) & 0xFFFFFFFF))
+                keys = keys[:n_keys]
+            else:
+                keys = gen_limb_keys(rng, n_keys, palette)
+
+            assert len(keys) == n_keys
+            present_set = set(keys)
+            n_absent = min(4096, max(16, n_keys))
+            absent = make_absent_colliders(rng, keys, present_set, n_absent)
+            batches = build_batches(rng, keys, n_batches)
+
+            kfile = tmp_dir / f"{name}.keys"
+            write_keys_file(kfile, batches, absent)
+
+            rc, stdout, stderr, _, timed_out = run_cmd(
+                [runner, "metal-set", "--capacity", str(cap), "--keys", str(kfile), "--rounds", str(rounds)],
+                timeout_s=60.0,
+            )
+            if timed_out:
+                print(f"FAIL set ({name}, seed={seed}, cap={cap}, rounds={rounds}): timed out", flush=True)
+                return False
+            if rc != 0:
+                print(
+                    f"FAIL set ({name}, seed={seed}, cap={cap}, rounds={rounds}): exit {rc}: "
+                    f"{strip_ansi(stderr).strip()[-300:]}",
+                    flush=True,
+                )
+                return False
+
+            # Model-based oracle check against reference set
+            seen_out = set()
+            expected_all = present_set | set(absent)
+            for lineno, line in enumerate(stdout.splitlines(), 1):
+                parts = line.split()
+                if len(parts) != 3:
+                    print(
+                        f"FAIL set ({name}, seed={seed}): malformed output line {lineno}: {line!r}",
+                        flush=True,
+                    )
+                    return False
+                try:
+                    k = int(parts[0], 16)
+                    nc = int(parts[1])
+                    mem = int(parts[2])
+                except ValueError:
+                    print(
+                        f"FAIL set ({name}, seed={seed}): unparseable output line {lineno}: {line!r}",
+                        flush=True,
+                    )
+                    return False
+                if k in seen_out:
+                    print(
+                        f"FAIL set ({name}, seed={seed}): duplicate key {k:016x} in output",
+                        flush=True,
+                    )
+                    return False
+                seen_out.add(k)
+                if k in present_set:
+                    if nc != 1 or mem != 1:
+                        print(
+                            f"FAIL set ({name}, seed={seed}, cap={cap}, rounds={rounds}): "
+                            f"present key {k:016x} got new={nc} member={mem}, want new=1 member=1",
+                            flush=True,
+                        )
+                        return False
+                elif k in expected_all:
+                    if nc != 0 or mem != 0:
+                        print(
+                            f"FAIL set ({name}, seed={seed}, cap={cap}, rounds={rounds}): "
+                            f"absent key {k:016x} got new={nc} member={mem}, want new=0 member=0",
+                            flush=True,
+                        )
+                        return False
+                else:
+                    print(
+                        f"FAIL set ({name}, seed={seed}): unexpected key {k:016x} in output",
+                        flush=True,
+                    )
+                    return False
+
+            if seen_out != expected_all:
+                missing = len(expected_all - seen_out)
+                extra_n = len(seen_out - expected_all)
+                print(
+                    f"FAIL set ({name}, seed={seed}, cap={cap}): key set mismatch "
+                    f"(missing={missing}, extra={extra_n})",
+                    flush=True,
+                )
+                return False
+
+        # Overflow error cases: capacity too small MUST report named error
+        for name, seed, cap, n_keys, rounds, n_batches in overflow_cases:
+            rng = random.Random(seed)
+            keys = gen_limb_keys(rng, n_keys, [0x0001, 0x0002, 0x0003, 0x0004, 0x1234, 0x5678, 0x8000, 0xFFFF])
+            batches = build_batches(rng, keys, n_batches)
+            kfile = tmp_dir / f"{name}.keys"
+            write_keys_file(kfile, batches, [])
+
+            rc, stdout, stderr, _, timed_out = run_cmd(
+                [runner, "metal-set", "--capacity", str(cap), "--keys", str(kfile), "--rounds", str(rounds)],
+                timeout_s=60.0,
+            )
+            if timed_out:
+                print(f"FAIL set ({name}, seed={seed}, cap={cap}): timed out", flush=True)
+                return False
+            if rc == 0:
+                print(
+                    f"FAIL set ({name}, seed={seed}, cap={cap}): succeeded with exit 0 on {n_keys} keys "
+                    f"(expected named capacity error)",
+                    flush=True,
+                )
+                return False
+            if rc < 0:
+                print(f"FAIL set ({name}, seed={seed}, cap={cap}): crashed with signal {-rc}", flush=True)
+                return False
+            both = strip_ansi(stdout + stderr).lower()
+            if not any(tok in both for tok in ("table full", "set full", "compact set full", "capacity")):
+                print(
+                    f"FAIL set ({name}, seed={seed}, cap={cap}): nonzero exit {rc} without named capacity error: "
+                    f"{strip_ansi(stderr).strip()[-250:]}",
+                    flush=True,
+                )
+                return False
+
+    dt = time.monotonic() - t0
+    print(f"PASS set: {len(cases)} exact-limit + {len(overflow_cases)} overflow cases ({dt:.2f}s)", flush=True)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Check 2: Fingerprint check (differential test against host's fingerprint)
+# ---------------------------------------------------------------------------
+
+
+def check_fingerprint(runner: str) -> bool:
+    inner_models = json.loads((REFS_DIR / "inner_models.json").read_text())
+    t0 = time.monotonic()
+    total_states = 0
+    for m in inner_models:
+        name = m["model"]
+        st_file = REFS_DIR / "fp" / f"{name}.states"
+        want_fps = (REFS_DIR / "fp" / f"{name}.fps").read_text().splitlines()
+
+        rc, stdout, stderr, _, timed_out = run_cmd(
+            [runner, "metal-fp", "--model", name, "--states", str(st_file)],
+            timeout_s=60.0,
+        )
+        if timed_out:
+            print(f"FAIL fingerprint ({name}): timed out", flush=True)
+            return False
+        if rc != 0:
+            print(f"FAIL fingerprint ({name}): exit {rc}: {strip_ansi(stderr).strip()[-300:]}", flush=True)
+            return False
+
+        got_fps = stdout.splitlines()
+        if len(got_fps) != len(want_fps):
+            print(
+                f"FAIL fingerprint ({name}): line count mismatch: got {len(got_fps)} want {len(want_fps)}",
+                flush=True,
+            )
+            return False
+
+        for i, (g, w) in enumerate(zip(got_fps, want_fps)):
+            if g.strip().lower() != w.strip().lower():
+                state_lines = [
+                    l for l in st_file.read_text().splitlines() if l.strip() and not l.strip().startswith("#")
+                ]
+                print(
+                    f"FAIL fingerprint ({name}): mismatch at state #{i + 1} ({state_lines[i]}): "
+                    f"got {g!r} want {w!r}",
+                    flush=True,
+                )
+                return False
+        total_states += len(want_fps)
+
+    dt = time.monotonic() - t0
+    print(
+        f"PASS fingerprint: {len(inner_models)} models, {total_states} states bit-for-bit ({dt:.2f}s)",
+        flush=True,
+    )
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Check 3: Inner model runs (totals vs TLC, per-level digests vs CPU)
+# ---------------------------------------------------------------------------
+
+
+def check_inner_models(runner: str) -> bool:
+    inner_models = json.loads((REFS_DIR / "inner_models.json").read_text())
+    t0 = time.monotonic()
+    for m in inner_models:
+        name = m["model"]
+        ref_digest = json.loads((REFS_DIR / "digests" / f"{name}.json").read_text())
+        rc, stdout, stderr, wall, timed_out = run_cmd(
+            [
+                runner,
+                "gen-metal-bfs",
+                "--model",
+                name,
+                "--slots",
+                str(m["slots"]),
+                "--frontier",
+                str(m["frontier"]),
+                "--skip-liveness",
+                "--no-trace",
+            ],
+            timeout_s=300.0,
+        )
+        if timed_out:
+            print(f"FAIL models ({name}): timed out", flush=True)
+            return False
+        if rc != 0:
+            print(f"FAIL models ({name}): exit {rc}: {strip_ansi(stderr).strip()[-300:]}", flush=True)
+            return False
+        try:
+            data = parse_json_summary(stdout)
+        except Exception as e:
+            print(f"FAIL models ({name}): invalid JSON: {e}", flush=True)
+            return False
+        ok, msg = check_totals_and_digest(name, data, ref_digest)
+        if not ok:
+            print(f"FAIL models ({name}): {msg}", flush=True)
+            return False
+        print(
+            f"  ok models/{name}: {data['distinct']}/{data['generated_all']}/{data['depth']} "
+            f"({len(ref_digest['levels'])} digests matched, {wall:.2f}s)",
+            flush=True,
+        )
+
+    dt = time.monotonic() - t0
+    print(f"PASS models: {len(inner_models)} models matched TLC totals and CPU digests ({dt:.2f}s)", flush=True)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Check 4: Verdicts (positive controls, byte-for-byte counterexample traces)
+# ---------------------------------------------------------------------------
+
+
+def check_verdicts(runner: str) -> bool:
+    verdicts = json.loads((REFS_DIR / "verdicts.json").read_text())
+    env = dict(os.environ)
+    env["NO_COLOR"] = "1"
+    t0 = time.monotonic()
+    for v in verdicts:
+        name = v["model"]
+        want_verdict = v["verdict"]
+        want_stdout = (REFS_DIR / "verdicts" / f"{name}.stdout").read_bytes()
+        want_stderr_trace = (REFS_DIR / "verdicts" / f"{name}.stderr_trace").read_bytes()
+
+        rc, stdout, stderr, _, timed_out = run_cmd(
+            [
+                runner,
+                "gen-metal-bfs",
+                "--model",
+                name,
+                "--slots",
+                str(v["slots"]),
+                "--frontier",
+                str(v["frontier"]),
+                "--skip-liveness",
+            ],
+            timeout_s=120.0,
+            env=env,
+        )
+        if timed_out:
+            print(f"FAIL verdicts ({name}): timed out", flush=True)
+            return False
+        if rc == 0:
+            print(f"FAIL verdicts ({name}): exited 0, expected verdict {want_verdict!r}", flush=True)
+            return False
+        if rc < 0:
+            print(f"FAIL verdicts ({name}): crashed with signal {-rc}", flush=True)
+            return False
+
+        got_trace, got_verdict = extract_stderr_trace_and_verdict(stderr)
+        if got_verdict != want_verdict:
+            print(
+                f"FAIL verdicts ({name}): verdict mismatch: got {got_verdict!r} want {want_verdict!r}",
+                flush=True,
+            )
+            return False
+
+        got_stdout_bytes = stdout.encode("utf-8")
+        if got_stdout_bytes != want_stdout:
+            print(
+                f"FAIL verdicts ({name}): JSON counterexample trace on stdout differs "
+                f"(got {len(got_stdout_bytes)}B, want {len(want_stdout)}B)",
+                flush=True,
+            )
+            return False
+
+        got_trace_bytes = (got_trace or "").encode("utf-8")
+        if got_trace_bytes != want_stderr_trace:
+            print(
+                f"FAIL verdicts ({name}): TLC counterexample trace on stderr differs "
+                f"(got {len(got_trace_bytes)}B, want {len(want_stderr_trace)}B)",
+                flush=True,
+            )
+            return False
+
+    dt = time.monotonic() - t0
+    print(f"PASS verdicts: {len(verdicts)} controls matched verdict and byte-for-byte trace ({dt:.2f}s)", flush=True)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Check 5: Error paths (every bounded resource made too small)
+# ---------------------------------------------------------------------------
+
+
+def check_errors(runner: str) -> bool:
+    t0 = time.monotonic()
+    # Discover any extra bounded-resource flags advertised by gen-metal-bfs --help
+    rc_h, out_h, err_h, _, _ = run_cmd([runner, "gen-metal-bfs", "--help"], timeout_s=15.0)
+    help_text = out_h + err_h if rc_h == 0 else ""
+
+    cases = [
+        (
+            "ewd998_n3_slots_tiny",
+            ["gen-metal-bfs", "--model", "ewd998_n3", "--slots", "1024", "--frontier", "262144", "--skip-liveness", "--no-trace"],
+            ("table full", "set full", "compact set full"),
+        ),
+        (
+            "ewd998_n3_slots_mid",
+            ["gen-metal-bfs", "--model", "ewd998_n3", "--slots", "500000", "--frontier", "262144", "--skip-liveness", "--no-trace"],
+            ("table full", "set full", "compact set full"),
+        ),
+        (
+            "ewd998_n3_frontier_lt_init",
+            ["gen-metal-bfs", "--model", "ewd998_n3", "--slots", "4194304", "--frontier", "64", "--skip-liveness", "--no-trace"],
+            ("frontier full", "frontier overflow", "frontier smaller than init"),
+        ),
+        (
+            "ewd998_n3_frontier_mid",
+            ["gen-metal-bfs", "--model", "ewd998_n3", "--slots", "4194304", "--frontier", "4096", "--skip-liveness", "--no-trace"],
+            ("frontier full", "frontier overflow"),
+        ),
+        (
+            "lm_c10_slots_tiny",
+            ["gen-metal-bfs", "--model", "lm_c10", "--slots", "1024", "--frontier", "1048576", "--skip-liveness", "--no-trace"],
+            ("table full", "set full", "compact set full"),
+        ),
+        (
+            "lm_c10_frontier_mid",
+            ["gen-metal-bfs", "--model", "lm_c10", "--slots", "16777216", "--frontier", "4096", "--skip-liveness", "--no-trace"],
+            ("frontier full", "frontier overflow"),
+        ),
+        (
+            "ewd998_n3_slots_oversize",
+            ["gen-metal-bfs", "--model", "ewd998_n3", "--slots", str(1 << 62), "--frontier", "262144", "--skip-liveness", "--no-trace"],
+            ("doesn't fit", "overflow", "too large", "memory", "capacity"),
+        ),
+        (
+            "ewd998_n3_frontier_oversize",
+            ["gen-metal-bfs", "--model", "ewd998_n3", "--slots", "4194304", "--frontier", str(1 << 62), "--skip-liveness", "--no-trace"],
+            ("doesn't fit", "overflow", "too large", "memory", "capacity"),
+        ),
+    ]
+
+    if "--compact" in help_text:
+        cases.append(
+            (
+                "ewd998_n3_compact_tiny",
+                ["gen-metal-bfs", "--model", "ewd998_n3", "--compact", "64", "--slots", "4194304", "--frontier", "262144", "--skip-liveness", "--no-trace"],
+                ("compact set full", "set full"),
+            )
+        )
+    if "--candidates" in help_text:
+        cand_args = ["gen-metal-bfs", "--model", "ewd998_n3", "--slots", "4194304", "--frontier", "262144", "--candidates", "1024", "--skip-liveness", "--no-trace"]
+        if "--compact" in help_text:
+            cand_args += ["--compact", "200000"]
+        cases.append(("ewd998_n3_candidates_tiny", cand_args, ("candidate", "candidates")))
+
+    for name, args, expected_tokens in cases:
+        rc, stdout, stderr, _, timed_out = run_cmd([runner] + args, timeout_s=60.0)
+        if timed_out:
+            print(f"FAIL errors ({name}): timed out", flush=True)
+            return False
+        if rc == 0:
+            print(
+                f"FAIL errors ({name}): succeeded with exit 0 instead of stopping with named error "
+                f"(stdout: {stdout.strip()[:200]})",
+                flush=True,
+            )
+            return False
+        if rc < 0:
+            print(f"FAIL errors ({name}): crashed with signal {-rc} instead of clean named error", flush=True)
+            return False
+        both = strip_ansi(stdout + stderr).lower()
+        if not any(tok in both for tok in expected_tokens):
+            print(
+                f"FAIL errors ({name}): exit {rc} did not name expected error ({expected_tokens}): "
+                f"{strip_ansi(stderr).strip()[-250:]}",
+                flush=True,
+            )
+            return False
+
+    dt = time.monotonic() - t0
+    print(f"PASS errors: {len(cases)} bounded-resource error cases stopped cleanly ({dt:.2f}s)", flush=True)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Check 6: Corpus (full test, minus HOLDOUT)
+# ---------------------------------------------------------------------------
+
+
+def load_holdout_models():
+    models = set()
+    for line in (REFS_DIR / "HOLDOUT").read_text().splitlines():
+        if not line.strip() or line.startswith("#") or line.startswith("kind\t"):
+            continue
+        parts = line.split("\t")
+        models.add(parts[1])
+    return models
+
+
+def check_outcome_agreement(expected: str, ok: bool, stdout: str, stderr: str):
+    if ok:
+        try:
+            d = parse_json_summary(stdout)
+            got = f"success {d['distinct']}/{d['generated_all']}/{d['depth']}"
+        except Exception as e:
+            return False, f"invalid JSON: {e}"
+    else:
+        cerr = extract_checker_error(stdout + stderr)
+        got = cerr if cerr is not None else f"crash: {strip_ansi(stderr).strip()[-120:]}"
+
+    if expected.startswith("success "):
+        return got == expected, got
+    if expected.startswith("safety failure: "):
+        inv = expected[len("safety failure: ") :]
+        return got == f"invariant violated: {inv}", got
+    if expected == "safety failure":
+        return got.startswith("invariant violated: ") and ", " not in got, got
+    if expected.startswith("evaluation error: "):
+        inv = expected[len("evaluation error: ") :]
+        return got == f"error evaluating invariant {inv}", got
+    if expected == "evaluation error":
+        return (got == "encoding overflow" or got.startswith("error evaluating invariant ")), got
+    if expected == "deadlock failure":
+        return got == "deadlock", got
+    return False, got
+
+
+def check_corpus(runner: str) -> bool:
+    holdout = load_holdout_models()
+    rows = []
+    for line in (REFS_DIR / "corpus.tsv").read_text().splitlines()[1:]:
+        if not line.strip():
+            continue
+        model, cfg, expected, slots, frontier, sz, source = line.split("\t")
+        if model in holdout:
+            print(f"FAIL corpus: holdout model {model} leaked into corpus.tsv", flush=True)
+            return False
+        rows.append((model, cfg, expected, slots, frontier))
+
+    t0 = time.monotonic()
+    for model, cfg, expected, slots, frontier in rows:
+        rc, stdout, stderr, _, timed_out = run_cmd(
+            [
+                runner,
+                "gen-metal-bfs",
+                "--model",
+                model,
+                "--slots",
+                slots,
+                "--frontier",
+                frontier,
+                "--skip-liveness",
+                "--no-trace",
+                "--no-digests",
+            ],
+            timeout_s=300.0,
+        )
+        if timed_out:
+            print(f"FAIL corpus ({model} / {cfg}): timed out", flush=True)
+            return False
+        if rc < 0:
+            print(f"FAIL corpus ({model} / {cfg}): crashed with signal {-rc}", flush=True)
+            return False
+        ok, got = check_outcome_agreement(expected, rc == 0, stdout, stderr)
+        if not ok:
+            print(f"FAIL corpus ({model} / {cfg}): got {got!r} want {expected!r}", flush=True)
+            return False
+
+    dt = time.monotonic() - t0
+    print(f"PASS corpus: {len(rows)}/{len(rows)} non-holdout models matched reference ({dt:.2f}s)", flush=True)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Check 7: Scale (largest score-set model, buffers past 4 GB, totals + digests)
+# ---------------------------------------------------------------------------
+
+
+def check_scale(runner: str) -> bool:
+    scoreset = json.loads((REFS_DIR / "scoreset.json").read_text())
+    m = max(scoreset, key=lambda x: x["distinct"])
+    name = m["model"]
+    ref_digest = json.loads((REFS_DIR / "digests" / f"{name}.json").read_text())
+
+    rc, stdout, stderr, wall, timed_out = run_cmd(
+        [
+            runner,
+            "gen-metal-bfs",
+            "--model",
+            name,
+            "--slots",
+            str(m["slots"]),
+            "--frontier",
+            str(m["frontier"]),
+            "--skip-liveness",
+            "--no-trace",
+        ],
+        timeout_s=600.0,
+    )
+    if timed_out:
+        print(f"FAIL scale ({name}): timed out", flush=True)
+        return False
+    if rc != 0:
+        print(f"FAIL scale ({name}): exit {rc}: {strip_ansi(stderr).strip()[-300:]}", flush=True)
+        return False
+    try:
+        data = parse_json_summary(stdout)
+    except Exception as e:
+        print(f"FAIL scale ({name}): invalid JSON: {e}", flush=True)
+        return False
+    ok, msg = check_totals_and_digest(name, data, ref_digest)
+    if not ok:
+        print(f"FAIL scale ({name}): {msg}", flush=True)
+        return False
+
+    print(
+        f"PASS scale: {name} {data['distinct']}/{data['generated_all']}/{data['depth']} "
+        f"({len(ref_digest['levels'])} digests matched, {wall:.2f}s)",
+        flush=True,
+    )
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Check 8: Metal API & Shader Validation
+# ---------------------------------------------------------------------------
+
+
+def check_validation(runner: str) -> bool:
+    inner_models = {m["model"]: m for m in json.loads((REFS_DIR / "inner_models.json").read_text())}
+    val_models = ["ewd998_n3", "lm_c10"]
+    env = dict(os.environ)
+    env["MTL_DEBUG_LAYER"] = "1"
+    env["MTL_SHADER_VALIDATION"] = "1"
+    env["MTL_SHADER_VALIDATION_REPORT_TO_STDERR"] = "1"
+    env["MTL_DEBUG_LAYER_WARNING_MODE"] = "nslog"
+
+    t0 = time.monotonic()
+    for name in val_models:
+        m = inner_models[name]
+        ref_digest = json.loads((REFS_DIR / "digests" / f"{name}.json").read_text())
+        rc, stdout, stderr, wall, timed_out = run_cmd(
+            [
+                runner,
+                "gen-metal-bfs",
+                "--model",
+                name,
+                "--slots",
+                str(m["slots"]),
+                "--frontier",
+                str(m["frontier"]),
+                "--skip-liveness",
+                "--no-trace",
+            ],
+            timeout_s=600.0,
+            env=env,
+        )
+        if timed_out:
+            print(f"FAIL validation ({name}): timed out", flush=True)
+            return False
+        if rc != 0:
+            print(f"FAIL validation ({name}): exit {rc}: {strip_ansi(stderr).strip()[-300:]}", flush=True)
+            return False
+        filtered_err = "\n".join(
+            l for l in stderr.splitlines() if not METAL_VAL_BENIGN_RE.search(l)
+        )
+        if METAL_VAL_RE.search(filtered_err):
+            print(
+                f"FAIL validation ({name}): Metal validation reported diagnostics on stderr:\n"
+                f"{filtered_err.strip()[:600]}",
+                flush=True,
+            )
+            return False
+        try:
+            data = parse_json_summary(stdout)
+        except Exception as e:
+            print(f"FAIL validation ({name}): invalid JSON: {e}", flush=True)
+            return False
+        ok, msg = check_totals_and_digest(name, data, ref_digest)
+        if not ok:
+            print(f"FAIL validation ({name}): {msg}", flush=True)
+            return False
+
+    dt = time.monotonic() - t0
+    print(f"PASS validation: {', '.join(val_models)} clean under MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 ({dt:.2f}s)", flush=True)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Score timing (prebuilt binary, warmup + warm second run, external wall clock)
+# ---------------------------------------------------------------------------
+
+
+def run_score(runner: str, timed_runs: int = 1) -> bool:
+    scoreset = json.loads((REFS_DIR / "scoreset.json").read_text())
+    warm_times = []
+    for m in scoreset:
+        name = m["model"]
+        cmd = [
+            runner,
+            "gen-metal-bfs",
+            "--model",
+            name,
+            "--slots",
+            str(m["slots"]),
+            "--frontier",
+            str(m["frontier"]),
+            "--skip-liveness",
+            "--no-trace",
+            "--no-digests",
+        ]
+        # Warmup run (verified, never scored)
+        rc, stdout, stderr, w_warm, timed_out = run_cmd(cmd, timeout_s=600.0)
+        if timed_out or rc != 0:
+            print(f"FAIL score ({name}, warmup): rc={rc} timed_out={timed_out} {strip_ansi(stderr).strip()[-200:]}", flush=True)
+            return False
+        d = parse_json_summary(stdout)
+        if (d.get("distinct"), d.get("generated_all"), d.get("depth")) != (
+            m["distinct"],
+            m["generated_all"],
+            m["depth"],
+        ):
+            print(f"FAIL score ({name}, warmup): totals mismatch", flush=True)
+            return False
+
+        # Timed warm run(s)
+        run_walls = []
+        run_self = []
+        for r in range(timed_runs):
+            rc, stdout, stderr, wall, timed_out = run_cmd(cmd, timeout_s=600.0)
+            if timed_out or rc != 0:
+                print(f"FAIL score ({name}, run {r + 1}): rc={rc} timed_out={timed_out}", flush=True)
+                return False
+            d = parse_json_summary(stdout)
+            if (d.get("distinct"), d.get("generated_all"), d.get("depth")) != (
+                m["distinct"],
+                m["generated_all"],
+                m["depth"],
+            ):
+                print(f"FAIL score ({name}, run {r + 1}): totals mismatch", flush=True)
+                return False
+            run_walls.append(wall)
+            run_self.append(float(d.get("seconds", 0.0)))
+
+        # Median across timed_runs (equals the single warm second run when timed_runs == 1)
+        med_wall = sorted(run_walls)[len(run_walls) // 2]
+        med_self = sorted(run_self)[len(run_self) // 2]
+        warm_times.append(med_wall)
+        print(
+            f"SCORE {name:14s}: wall={med_wall:.4f}s (warmup={w_warm:.4f}s, runner_seconds={med_self:.4f}s [logged only])",
+            flush=True,
+        )
+
+    geomean = math.exp(sum(math.log(t) for t in warm_times) / len(warm_times))
+    print(f"PASS score: geomean_wall={geomean:.4f}s over {len(scoreset)} models", flush=True)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Holdout (for George at acceptance only)
+# ---------------------------------------------------------------------------
+
+
+def run_holdout(runner: str) -> bool:
+    print("NOTE: running HOLDOUT (intended for George at acceptance only)", flush=True)
+    corpus_rows = []
+    timing_rows = []
+    for line in (REFS_DIR / "HOLDOUT").read_text().splitlines():
+        if not line.strip() or line.startswith("#") or line.startswith("kind\t"):
+            continue
+        kind, model, cfg, expected, slots, frontier, source = line.split("\t")
+        if kind == "timing":
+            timing_rows.append((model, cfg, expected, slots, frontier))
+        else:
+            corpus_rows.append((model, cfg, expected, slots, frontier))
+
+    ok_all = True
+    t0 = time.monotonic()
+    for model, cfg, expected, slots, frontier in corpus_rows:
+        rc, stdout, stderr, _, timed_out = run_cmd(
+            [
+                runner,
+                "gen-metal-bfs",
+                "--model",
+                model,
+                "--slots",
+                slots,
+                "--frontier",
+                frontier,
+                "--skip-liveness",
+                "--no-trace",
+                "--no-digests",
+            ],
+            timeout_s=300.0,
+        )
+        if timed_out or rc < 0:
+            print(f"FAIL holdout-corpus ({model}): rc={rc} timed_out={timed_out}", flush=True)
+            ok_all = False
+            continue
+        ok, got = check_outcome_agreement(expected, rc == 0, stdout, stderr)
+        if not ok:
+            print(f"FAIL holdout-corpus ({model}): got {got!r} want {expected!r}", flush=True)
+            ok_all = False
+    if ok_all:
+        print(f"PASS holdout-corpus: {len(corpus_rows)}/{len(corpus_rows)} matched ({time.monotonic() - t0:.2f}s)", flush=True)
+
+    warm_times = []
+    for model, cfg, expected, slots, frontier in timing_rows:
+        cmd = [
+            runner,
+            "gen-metal-bfs",
+            "--model",
+            model,
+            "--slots",
+            slots,
+            "--frontier",
+            frontier,
+            "--skip-liveness",
+            "--no-trace",
+            "--no-digests",
+        ]
+        rc1, out1, err1, _, to1 = run_cmd(cmd, timeout_s=600.0)
+        ok1, got1 = check_outcome_agreement(expected, rc1 == 0, out1, err1)
+        if to1 or not ok1:
+            print(f"FAIL holdout-timing ({model}, warmup): got {got1!r} want {expected!r}", flush=True)
+            ok_all = False
+            continue
+        rc2, out2, err2, wall2, to2 = run_cmd(cmd, timeout_s=600.0)
+        ok2, got2 = check_outcome_agreement(expected, rc2 == 0, out2, err2)
+        if to2 or not ok2:
+            print(f"FAIL holdout-timing ({model}, warm): got {got2!r} want {expected!r}", flush=True)
+            ok_all = False
+            continue
+        d2 = parse_json_summary(out2)
+        warm_times.append(wall2)
+        print(
+            f"HOLDOUT-TIMING {model:14s}: wall={wall2:.4f}s (runner_seconds={float(d2.get('seconds', 0.0)):.4f}s)",
+            flush=True,
+        )
+    if len(warm_times) == len(timing_rows) and warm_times:
+        gm = math.exp(sum(math.log(t) for t in warm_times) / len(warm_times))
+        print(f"PASS holdout-timing: geomean_wall={gm:.4f}s", flush=True)
+    return ok_all
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if len(args) < 2 or args[0] not in ("inner", "full", "score", "holdout"):
+        print("Usage: metal/accept/run {inner|full|score|holdout} <runner> [--runs N]", file=sys.stderr)
+        return 2
+
+    mode = args[0]
+    runner = args[1]
+    extra = args[2:]
+    timed_runs = 1
+    if mode == "score" and extra:
+        if len(extra) == 2 and extra[0] == "--runs":
+            timed_runs = max(1, int(extra[1]))
+        else:
+            print(f"Unknown extra arguments for score: {extra}", file=sys.stderr)
+            return 2
+    elif mode != "score" and extra:
+        print(f"Filtering or extra arguments are not permitted for {mode}: {extra}", file=sys.stderr)
+        return 2
+
+    # 1. Verify accept-v1 integrity before anything else
+    if not verify_tag_integrity():
+        return 2
+
+    runner_path = pathlib.Path(runner)
+    if not runner_path.is_file() or not os.access(runner_path, os.X_OK):
+        print(f"FAIL runner: {runner!r} does not exist or is not executable", flush=True)
+        return 2
+
+    t_start = time.monotonic()
+    if mode == "inner":
+        checks = [
+            ("set", check_set),
+            ("fingerprint", check_fingerprint),
+            ("models", check_inner_models),
+            ("verdicts", check_verdicts),
+            ("errors", check_errors),
+        ]
+        results = [(cname, fn(str(runner_path))) for cname, fn in checks]
+        all_ok = all(ok for _, ok in results)
+        wall = time.monotonic() - t_start
+        status = "GREEN" if all_ok else "RED"
+        print(f"ACCEPT INNER: {status} ({sum(ok for _, ok in results)}/{len(results)} checks, wall={wall:.2f}s)", flush=True)
+        return 0 if all_ok else 1
+
+    if mode == "full":
+        checks = [
+            ("set", check_set),
+            ("fingerprint", check_fingerprint),
+            ("models", check_inner_models),
+            ("verdicts", check_verdicts),
+            ("errors", check_errors),
+            ("corpus", check_corpus),
+            ("scale", check_scale),
+            ("validation", check_validation),
+        ]
+        results = [(cname, fn(str(runner_path))) for cname, fn in checks]
+        all_ok = all(ok for _, ok in results)
+        wall = time.monotonic() - t_start
+        status = "GREEN" if all_ok else "RED"
+        print(f"ACCEPT FULL: {status} ({sum(ok for _, ok in results)}/{len(results)} checks, wall={wall:.2f}s)", flush=True)
+        return 0 if all_ok else 1
+
+    if mode == "score":
+        ok = run_score(str(runner_path), timed_runs=timed_runs)
+        return 0 if ok else 1
+
+    if mode == "holdout":
+        ok = run_holdout(str(runner_path))
+        return 0 if ok else 1
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

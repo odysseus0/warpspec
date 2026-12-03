@@ -1,0 +1,7 @@
+# Score set: largest committed configuration of each benchmark family whose CPU run fits in half
+# this Mac's RAM (128 GiB / 2 = 64 GiB = 68.72 GB). All four fit cleanly on this M4 Max.
+family	model	distinct	generated_all	depth	slots	frontier	cpu_rss_gb	source
+EWD998	ewd998p5_n4	2127805446	23823264566	136	3000000000	134217728	28.08	results/gpu/regate7/size-ewd998p5_n4-r1.json
+LamportMutex	lm_n4c5	561679480	4003020830	65	1073741824	67108864	17.08	results/tlc/lm-n4-c5-w24.log
+PaxosCommit	pc_r3	1357590081	25802622634	41	2147483648	200000000	46.60	results/tlc/pc-r3-w24.log
+KeyValueStore	kvs_large	594616815	13385471536	30	1073741824	134217728	12.16	results/gpu/kvs2/kvs-large-r1.json

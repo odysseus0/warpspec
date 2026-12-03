@@ -1,0 +1,8 @@
+Error: Invariant A is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+x = 0
+
+State 2: <Next>
+x = 2
+

@@ -1,0 +1,86 @@
+[
+  {
+    "kind": "trace_fixture",
+    "model": "trace_diehard",
+    "verdict": "invariant violated: NotSolved",
+    "slots": 1048576,
+    "frontier": 262144
+  },
+  {
+    "kind": "trace_fixture",
+    "model": "trace_mcdieharder",
+    "verdict": "invariant violated: NotSolved",
+    "slots": 1048576,
+    "frontier": 262144
+  },
+  {
+    "kind": "trace_fixture",
+    "model": "trace_missionaries",
+    "verdict": "invariant violated: Solution",
+    "slots": 1048576,
+    "frontier": 262144
+  },
+  {
+    "kind": "trace_fixture",
+    "model": "trace_hanoi",
+    "verdict": "invariant violated: NotSolved",
+    "slots": 1048576,
+    "frontier": 262144
+  },
+  {
+    "kind": "trace_fixture",
+    "model": "trace_deadlock",
+    "verdict": "deadlock",
+    "slots": 1048576,
+    "frontier": 262144
+  },
+  {
+    "kind": "trace_fixture",
+    "model": "trace_rich",
+    "verdict": "invariant violated: Safe",
+    "slots": 1048576,
+    "frontier": 262144
+  },
+  {
+    "kind": "trace_fixture",
+    "model": "trace_values",
+    "verdict": "invariant violated: Inv",
+    "slots": 1048576,
+    "frontier": 262144
+  },
+  {
+    "kind": "trace_fixture",
+    "model": "trace_twoinv",
+    "verdict": "invariant violated: A",
+    "slots": 1048576,
+    "frontier": 262144
+  },
+  {
+    "kind": "corpus_invariant",
+    "model": "s_staleviewshrink_staleshrinkv3cascade",
+    "verdict": "invariant violated: Safety",
+    "slots": 1048576,
+    "frontier": 262144
+  },
+  {
+    "kind": "corpus_invariant",
+    "model": "s_acp_acp_nb_wrong_tlc",
+    "verdict": "invariant violated: AC1",
+    "slots": 1048576,
+    "frontier": 262144
+  },
+  {
+    "kind": "corpus_invariant",
+    "model": "s_spanning_mc_spanning",
+    "verdict": "invariant violated: TypeOK",
+    "slots": 1048576,
+    "frontier": 262144
+  },
+  {
+    "kind": "regress_eval_error",
+    "model": "s_specs_regress_memochecks",
+    "verdict": "error evaluating invariant Inv",
+    "slots": 1048576,
+    "frontier": 262144
+  }
+]

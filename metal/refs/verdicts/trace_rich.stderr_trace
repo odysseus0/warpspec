@@ -1,0 +1,62 @@
+Error: Invariant Safe is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ pc = (p1 :> "idle" @@ p2 :> "idle" @@ p3 :> "idle")
+/\ queue = <<>>
+/\ msgs = {}
+/\ info = [count |-> 0, last |-> p1, ok |-> FALSE]
+/\ seen = <<FALSE, FALSE>>
+/\ pair = <<0, "x">>
+/\ trail = <<>>
+/\ hist = (p1 :> {} @@ p2 :> {} @@ p3 :> {})
+
+State 2: <Enqueue(p1)>
+/\ pc = (p1 :> "wait" @@ p2 :> "idle" @@ p3 :> "idle")
+/\ queue = <<p1>>
+/\ msgs = {}
+/\ info = [count |-> 0, last |-> p1, ok |-> FALSE]
+/\ seen = <<TRUE, FALSE>>
+/\ pair = <<0, "x">>
+/\ trail = <<>>
+/\ hist = (p1 :> {} @@ p2 :> {} @@ p3 :> {})
+
+State 3: <Enqueue(p2)>
+/\ pc = (p1 :> "wait" @@ p2 :> "wait" @@ p3 :> "idle")
+/\ queue = <<p1, p2>>
+/\ msgs = {}
+/\ info = [count |-> 0, last |-> p1, ok |-> FALSE]
+/\ seen = <<TRUE, FALSE>>
+/\ pair = <<0, "x">>
+/\ trail = <<>>
+/\ hist = (p1 :> {} @@ p2 :> {} @@ p3 :> {})
+
+State 4: <Enqueue(p3)>
+/\ pc = (p1 :> "wait" @@ p2 :> "wait" @@ p3 :> "wait")
+/\ queue = <<p1, p2, p3>>
+/\ msgs = {}
+/\ info = [count |-> 0, last |-> p1, ok |-> FALSE]
+/\ seen = <<TRUE, FALSE>>
+/\ pair = <<0, "x">>
+/\ trail = <<>>
+/\ hist = (p1 :> {} @@ p2 :> {} @@ p3 :> {})
+
+State 5: <Send(p1,0)>
+/\ pc = (p1 :> "done" @@ p2 :> "wait" @@ p3 :> "wait")
+/\ queue = <<p1, p2, p3>>
+/\ msgs = {[from |-> p1, val |-> 0]}
+/\ info = [count |-> 1, last |-> p1, ok |-> TRUE]
+/\ seen = <<TRUE, TRUE>>
+/\ pair = <<0, "x">>
+/\ trail = <<[n |-> 0, who |-> p1]>>
+/\ hist = (p1 :> {0, 7} @@ p2 :> {} @@ p3 :> {})
+
+State 6: <Send(p2,0)>
+/\ pc = (p1 :> "done" @@ p2 :> "done" @@ p3 :> "wait")
+/\ queue = <<p1, p2, p3>>
+/\ msgs = {[from |-> p1, val |-> 0], [from |-> p2, val |-> 1]}
+/\ info = [count |-> 2, last |-> p2, ok |-> TRUE]
+/\ seen = <<TRUE, FALSE>>
+/\ pair = <<0, "x">>
+/\ trail = <<[n |-> 0, who |-> p1], [n |-> 0, who |-> p2]>>
+/\ hist = (p1 :> {0, 7} @@ p2 :> {1, 7} @@ p3 :> {})
+

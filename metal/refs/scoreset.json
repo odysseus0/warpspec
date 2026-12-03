@@ -1,0 +1,62 @@
+[
+  {
+    "family": "EWD998",
+    "model": "ewd998p5_n4",
+    "cfg": "specs/ewd998/MC_EWD998_p5_N4.cfg",
+    "distinct": 2127805446,
+    "generated_all": 23823264566,
+    "depth": 136,
+    "widest_level": 95934723,
+    "state_words": 1,
+    "symmetry": false,
+    "slots": 3000000000,
+    "frontier": 134217728,
+    "cpu_rss_gb_measured": 28.08,
+    "source": "results/gpu/regate7/size-ewd998p5_n4-r1.json"
+  },
+  {
+    "family": "LamportMutex",
+    "model": "lm_n4c5",
+    "cfg": "specs/lamport_mutex/MC_n4_c5.cfg",
+    "distinct": 561679480,
+    "generated_all": 4003020830,
+    "depth": 65,
+    "widest_level": 34130915,
+    "state_words": 6,
+    "symmetry": false,
+    "slots": 1073741824,
+    "frontier": 67108864,
+    "cpu_rss_gb_measured": 17.08,
+    "source": "results/tlc/lm-n4-c5-w24.log"
+  },
+  {
+    "family": "PaxosCommit",
+    "model": "pc_r3",
+    "cfg": "specs/paxos_commit/PaxosCommit_rm3.cfg",
+    "distinct": 1357590081,
+    "generated_all": 25802622634,
+    "depth": 41,
+    "widest_level": 148281096,
+    "state_words": 5,
+    "symmetry": false,
+    "slots": 2147483648,
+    "frontier": 200000000,
+    "cpu_rss_gb_measured": 46.6,
+    "source": "results/tlc/pc-r3-w24.log"
+  },
+  {
+    "family": "KeyValueStore",
+    "model": "kvs_large",
+    "cfg": "specs/kvs/MCKVSSafetyLarge.cfg",
+    "distinct": 594616815,
+    "generated_all": 13385471536,
+    "depth": 30,
+    "widest_level": 99015928,
+    "state_words": 1,
+    "symmetry": true,
+    "slots": 1073741824,
+    "frontier": 134217728,
+    "cpu_rss_gb_measured": 12.16,
+    "source": "results/gpu/kvs2/kvs-large-r1.json"
+  }
+]

@@ -1,0 +1,47 @@
+# Held-out models for acceptance by George only (do not run during Phase 1 or Phase 2).
+# Corpus holdout: 40/201 models (~1/5: 21 tlaplus/Examples + 19 specs/regress) chosen once by
+# Python random.Random(20261202).shuffle over sorted eligible models (excluding inner-test verdict controls).
+# Timing holdout: 2 committed benchmark models from two distinct families, outside the score set and inner test.
+kind	model	cfg	expected	slots	frontier	source
+timing	ewd998big_n4	specs/ewd998/MC_EWD998_big_N4.cfg	success 1566720292/17449320058/135	2600000000	134217728	results/tlc/ewd998big-n4-w24.log
+timing	lm_n4c4	specs/lamport_mutex/MC_n4_c4.cfg	success 37706250/274500203/51	134217728	16777216	results/tlc/lm-n4-c4-w24.log
+corpus	s_bcastbyz_bcastbyznobcast	specifications/bcastByz/bcastByzNoBcast.cfg	success 45/90/1	1048576	262144	bcastbyz_bcastbyznobcast-w1.log
+corpus	s_byihive_voucherissue	specifications/byihive/VoucherIssue.cfg	success 4199/26848/11	1048576	262144	byihive_voucherissue-w1.log
+corpus	s_byihive_vouchertransfer	specifications/byihive/VoucherTransfer.cfg	success 4197/26848/11	1048576	262144	manifest
+corpus	s_cartalkpuzzle_cartalkpuzzle_toolbox_model_1_mc	specifications/CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC.cfg	success 0/0/0	1048576	262144	manifest
+corpus	s_chameneos_chameneos	specifications/Chameneos/Chameneos.cfg	success 34534/104697/13	1048576	262144	manifest
+corpus	s_cigarettesmokers_cigarettesmokers	specifications/CigaretteSmokers/CigaretteSmokers.cfg	success 6/15/2	1048576	262144	manifest
+corpus	s_dijkstra_mutex_dijkstramutex_toolbox_lspec_model_mc	specifications/dijkstra-mutex/DijkstraMutex.toolbox/LSpec-model/MC.cfg	success 90882/282810/54	1048576	262144	dijkstra_mutex_dijkstramutex_toolbox_lspec_model_mc-w1.log
+corpus	s_echo_mcecho	specifications/echo/MCEcho.cfg	success 75/116/16	1048576	262144	manifest
+corpus	s_ewd687a_mcewd687a	specifications/ewd687a/MCEWD687a.cfg	success 18028/137161/27	1048576	262144	ewd687a_mcewd687a-w1.log
+corpus	s_ewd840_ewd840	specifications/ewd840/EWD840.cfg	success 302/2001/9	1048576	262144	ewd840_ewd840-w1.log
+corpus	s_ewd998_ewd998	specifications/ewd998/EWD998.cfg	success 248006200/2696907118/104	536870912	134217728	ewd998-n4-w1.log
+corpus	s_glowingraccoon_clean	specifications/glowingRaccoon/clean.cfg	success 63/99/10	1048576	262144	glowingraccoon_clean-w1.log
+corpus	s_majority_mcmajority	specifications/Majority/MCMajority.cfg	success 2733/3459/6	1048576	262144	manifest
+corpus	s_misrareachability_mcreachabilitytestallgraphs	specifications/MisraReachability/MCReachabilityTestAllGraphs.cfg	success 0/0/0	1048576	262144	manifest
+corpus	s_moving_cat_puzzle_catoddboxes	specifications/Moving_Cat_Puzzle/CatOddBoxes.cfg	success 30/78/1	1048576	262144	moving_cat_puzzle_catoddboxes-w1.log
+corpus	s_specificationrefinement_abstract	specifications/SpecificationRefinement/abstract.cfg	success 4/5/3	1048576	262144	manifest
+corpus	s_specifyingsystems_advancedexamples_mcinnersequential	specifications/SpecifyingSystems/AdvancedExamples/MCInnerSequential.cfg	success 3528/24368/9	1048576	262144	specifyingsystems_advancedexamples_mcinnersequential-w1.log
+corpus	s_specifyingsystems_asynchronousinterface_asynchinterface	specifications/SpecifyingSystems/AsynchronousInterface/AsynchInterface.cfg	success 12/30/2	1048576	262144	manifest
+corpus	s_specifyingsystems_asynchronousinterface_printvalues	specifications/SpecifyingSystems/AsynchronousInterface/PrintValues.cfg	success 0/0/0	1048576	262144	manifest
+corpus	s_specifyingsystems_simplemath_simplemath	specifications/SpecifyingSystems/SimpleMath/SimpleMath.cfg	success 0/0/0	1048576	262144	manifest
+corpus	s_staleviewshrink_staleshrinkv6tooshort	specifications/StaleViewShrink/StaleShrinkV6TooShort.cfg	safety failure: Safety	16777216	4194304	staleviewshrink_staleshrinkv6tooshort-w1.log
+regress	s_specs_regress_chooseordersets	specs/regress/ChooseOrderSets.cfg	success 1/2/1	1048576	262144	specs/regress/manifest.json
+regress	s_specs_regress_constraintboundhidesfield	specs/regress/ConstraintBoundHidesField.cfg	evaluation error	16777216	4194304	specs/regress/manifest.json
+regress	s_specs_regress_constrainterrororder	specs/regress/ConstraintErrorOrder.cfg	evaluation error	16777216	4194304	specs/regress/manifest.json
+regress	s_specs_regress_emptydomainordercycle	specs/regress/EmptyDomainOrderCycle.cfg	success 1/2/1	1048576	262144	specs/regress/manifest.json
+regress	s_specs_regress_enabledscope	specs/regress/EnabledScope.cfg	success 2/3/2	1048576	262144	specs/regress/manifest.json
+regress	s_specs_regress_guardedcase	specs/regress/GuardedCase.cfg	success 48/303/6	1048576	262144	manifest
+regress	s_specs_regress_guardedcount	specs/regress/GuardedCount.cfg	success 2/7/2	1048576	262144	manifest
+regress	s_specs_regress_invboundcon	specs/regress/InvBoundCon.cfg	safety failure: Inv	16777216	4194304	specs/regress/manifest.json
+regress	s_specs_regress_invboundseen	specs/regress/InvBoundSeen.cfg	safety failure: TypeOK	16777216	4194304	specs/regress/manifest.json
+regress	s_specs_regress_livereviewif	specs/regress/LiveReviewIf.cfg	success 2/3/2	1048576	262144	manifest
+regress	s_specs_regress_liveterm	specs/regress/LiveTerm.cfg	success 7/10/3	1048576	262144	manifest
+regress	s_specs_regress_paramstateinst	specs/regress/ParamStateInst.cfg	success 648/2224/17	1048576	262144	specs/regress/manifest.json
+regress	s_specs_regress_paramstatelive	specs/regress/ParamStateLive.cfg	success 9/17/7	1048576	262144	specs/regress/manifest.json
+regress	s_specs_regress_subsetfilter	specs/regress/SubsetFilter.cfg	success 8/20/1	1048576	262144	specs/regress/manifest.json
+regress	s_specs_regress_symconstraint	specs/regress/SymConstraint.cfg	success 3/7/1	1048576	262144	manifest
+regress	s_specs_regress_theoremtuple	specs/regress/TheoremTuple.cfg	success 0/0/0	1048576	262144	manifest
+regress	s_specs_regress_variantconstraintkey	specs/regress/VariantConstraintKey.cfg	evaluation error	16777216	4194304	specs/regress/manifest.json
+regress	s_specs_regress_variantfield	specs/regress/VariantField.cfg	evaluation error: Bound	16777216	4194304	specs/regress/manifest.json
+regress	s_specs_regress_variantfieldexcept	specs/regress/VariantFieldExcept.cfg	success 2/3/2	1048576	262144	specs/regress/manifest.json

@@ -1,0 +1,98 @@
+Error: Invariant NotSolved is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+towers = <<31, 0, 0>>
+
+State 2: <Next>
+towers = <<30, 0, 1>>
+
+State 3: <Next>
+towers = <<28, 2, 1>>
+
+State 4: <Next>
+towers = <<28, 3, 0>>
+
+State 5: <Next>
+towers = <<24, 3, 4>>
+
+State 6: <Next>
+towers = <<25, 2, 4>>
+
+State 7: <Next>
+towers = <<25, 0, 6>>
+
+State 8: <Next>
+towers = <<24, 0, 7>>
+
+State 9: <Next>
+towers = <<16, 8, 7>>
+
+State 10: <Next>
+towers = <<16, 9, 6>>
+
+State 11: <Next>
+towers = <<18, 9, 4>>
+
+State 12: <Next>
+towers = <<19, 8, 4>>
+
+State 13: <Next>
+towers = <<19, 12, 0>>
+
+State 14: <Next>
+towers = <<18, 12, 1>>
+
+State 15: <Next>
+towers = <<16, 14, 1>>
+
+State 16: <Next>
+towers = <<16, 15, 0>>
+
+State 17: <Next>
+towers = <<0, 15, 16>>
+
+State 18: <Next>
+towers = <<1, 14, 16>>
+
+State 19: <Next>
+towers = <<1, 12, 18>>
+
+State 20: <Next>
+towers = <<0, 12, 19>>
+
+State 21: <Next>
+towers = <<4, 8, 19>>
+
+State 22: <Next>
+towers = <<4, 9, 18>>
+
+State 23: <Next>
+towers = <<6, 9, 16>>
+
+State 24: <Next>
+towers = <<7, 8, 16>>
+
+State 25: <Next>
+towers = <<7, 0, 24>>
+
+State 26: <Next>
+towers = <<6, 0, 25>>
+
+State 27: <Next>
+towers = <<4, 2, 25>>
+
+State 28: <Next>
+towers = <<4, 3, 24>>
+
+State 29: <Next>
+towers = <<0, 3, 28>>
+
+State 30: <Next>
+towers = <<1, 2, 28>>
+
+State 31: <Next>
+towers = <<1, 0, 30>>
+
+State 32: <Next>
+towers = <<0, 0, 31>>
+

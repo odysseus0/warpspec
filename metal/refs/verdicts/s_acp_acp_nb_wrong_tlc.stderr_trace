@@ -1,0 +1,54 @@
+Error: Invariant AC1 is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ participant = (p0 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> FALSE] @@ p1 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> FALSE])
+/\ coordinator = [alive |-> TRUE, broadcast |-> (p0 :> notsent @@ p1 :> notsent), decision |-> undecided, faulty |-> FALSE, request |-> (p0 :> FALSE @@ p1 :> FALSE), vote |-> (p0 :> waiting @@ p1 :> waiting)]
+
+State 2: <request(p0)>
+/\ participant = (p0 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> FALSE] @@ p1 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> FALSE])
+/\ coordinator = [alive |-> TRUE, broadcast |-> (p0 :> notsent @@ p1 :> notsent), decision |-> undecided, faulty |-> FALSE, request |-> (p0 :> TRUE @@ p1 :> FALSE), vote |-> (p0 :> waiting @@ p1 :> waiting)]
+
+State 3: <sendVote(p0)>
+/\ participant = (p0 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE] @@ p1 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> FALSE])
+/\ coordinator = [alive |-> TRUE, broadcast |-> (p0 :> notsent @@ p1 :> notsent), decision |-> undecided, faulty |-> FALSE, request |-> (p0 :> TRUE @@ p1 :> FALSE), vote |-> (p0 :> waiting @@ p1 :> waiting)]
+
+State 4: <request(p1)>
+/\ participant = (p0 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE] @@ p1 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> FALSE])
+/\ coordinator = [alive |-> TRUE, broadcast |-> (p0 :> notsent @@ p1 :> notsent), decision |-> undecided, faulty |-> FALSE, request |-> (p0 :> TRUE @@ p1 :> TRUE), vote |-> (p0 :> waiting @@ p1 :> waiting)]
+
+State 5: <sendVote(p1)>
+/\ participant = (p0 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE] @@ p1 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE])
+/\ coordinator = [alive |-> TRUE, broadcast |-> (p0 :> notsent @@ p1 :> notsent), decision |-> undecided, faulty |-> FALSE, request |-> (p0 :> TRUE @@ p1 :> TRUE), vote |-> (p0 :> waiting @@ p1 :> waiting)]
+
+State 6: <getVote(p0)>
+/\ participant = (p0 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE] @@ p1 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE])
+/\ coordinator = [alive |-> TRUE, broadcast |-> (p0 :> notsent @@ p1 :> notsent), decision |-> undecided, faulty |-> FALSE, request |-> (p0 :> TRUE @@ p1 :> TRUE), vote |-> (p0 :> yes @@ p1 :> waiting)]
+
+State 7: <getVote(p1)>
+/\ participant = (p0 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE] @@ p1 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE])
+/\ coordinator = [alive |-> TRUE, broadcast |-> (p0 :> notsent @@ p1 :> notsent), decision |-> undecided, faulty |-> FALSE, request |-> (p0 :> TRUE @@ p1 :> TRUE), vote |-> (p0 :> yes @@ p1 :> yes)]
+
+State 8: <makeDecision>
+/\ participant = (p0 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE] @@ p1 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE])
+/\ coordinator = [alive |-> TRUE, broadcast |-> (p0 :> notsent @@ p1 :> notsent), decision |-> commit, faulty |-> FALSE, request |-> (p0 :> TRUE @@ p1 :> TRUE), vote |-> (p0 :> yes @@ p1 :> yes)]
+
+State 9: <coordBroadcast(p0)>
+/\ participant = (p0 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE] @@ p1 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE])
+/\ coordinator = [alive |-> TRUE, broadcast |-> (p0 :> commit @@ p1 :> notsent), decision |-> commit, faulty |-> FALSE, request |-> (p0 :> TRUE @@ p1 :> TRUE), vote |-> (p0 :> yes @@ p1 :> yes)]
+
+State 10: <decide(p0)>
+/\ participant = (p0 :> [alive |-> TRUE, decision |-> commit, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE] @@ p1 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE])
+/\ coordinator = [alive |-> TRUE, broadcast |-> (p0 :> commit @@ p1 :> notsent), decision |-> commit, faulty |-> FALSE, request |-> (p0 :> TRUE @@ p1 :> TRUE), vote |-> (p0 :> yes @@ p1 :> yes)]
+
+State 11: <parDie(p0)>
+/\ participant = (p0 :> [alive |-> FALSE, decision |-> commit, faulty |-> TRUE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE] @@ p1 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE])
+/\ coordinator = [alive |-> TRUE, broadcast |-> (p0 :> commit @@ p1 :> notsent), decision |-> commit, faulty |-> FALSE, request |-> (p0 :> TRUE @@ p1 :> TRUE), vote |-> (p0 :> yes @@ p1 :> yes)]
+
+State 12: <coordDie>
+/\ participant = (p0 :> [alive |-> FALSE, decision |-> commit, faulty |-> TRUE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE] @@ p1 :> [alive |-> TRUE, decision |-> undecided, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE])
+/\ coordinator = [alive |-> FALSE, broadcast |-> (p0 :> commit @@ p1 :> notsent), decision |-> commit, faulty |-> TRUE, request |-> (p0 :> TRUE @@ p1 :> TRUE), vote |-> (p0 :> yes @@ p1 :> yes)]
+
+State 13: <abortOnTimeout(p1)>
+/\ participant = (p0 :> [alive |-> FALSE, decision |-> commit, faulty |-> TRUE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE] @@ p1 :> [alive |-> TRUE, decision |-> abort, faulty |-> FALSE, forward |-> (p0 :> notsent @@ p1 :> notsent), vote |-> yes, voteSent |-> TRUE])
+/\ coordinator = [alive |-> FALSE, broadcast |-> (p0 :> commit @@ p1 :> notsent), decision |-> commit, faulty |-> TRUE, request |-> (p0 :> TRUE @@ p1 :> TRUE), vote |-> (p0 :> yes @@ p1 :> yes)]
+

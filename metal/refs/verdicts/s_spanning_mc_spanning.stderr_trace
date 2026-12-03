@@ -1,0 +1,17 @@
+Error: Invariant TypeOK is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ prnt = <<NoPrnt, NoPrnt, NoPrnt>>
+/\ rpt = <<FALSE, FALSE, FALSE>>
+/\ msg = {}
+
+State 2: <Next>
+/\ prnt = <<NoPrnt, NoPrnt, NoPrnt>>
+/\ rpt = <<FALSE, FALSE, FALSE>>
+/\ msg = {<<1, 2>>}
+
+State 3: <Next>
+/\ prnt = <<NoPrnt, 1, NoPrnt>>
+/\ rpt = <<FALSE, FALSE, FALSE>>
+/\ msg = {<<1, 2>>}
+

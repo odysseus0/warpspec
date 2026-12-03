@@ -1,0 +1,114 @@
+Error: Invariant Safety is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ now = 0
+/\ holds = {1, 2, 3, 4}
+/\ intent = <<0, 0, 0, 0>>
+/\ announced = {}
+/\ snapshots = <<>>
+
+State 2: <Announce(4)>
+/\ now = 0
+/\ holds = {1, 2, 3, 4}
+/\ intent = <<0, 0, 0, 4>>
+/\ announced = {4}
+/\ snapshots = <<>>
+
+State 3: <AdvanceTime>
+/\ now = 1
+/\ holds = {1, 2, 3, 4}
+/\ intent = <<0, 0, 0, 4>>
+/\ announced = {4}
+/\ snapshots = <<<<{1, 2, 3, 4}, {4}>>>>
+
+State 4: <Announce(3)>
+/\ now = 1
+/\ holds = {1, 2, 3, 4}
+/\ intent = <<0, 0, 5, 4>>
+/\ announced = {3, 4}
+/\ snapshots = <<<<{1, 2, 3, 4}, {4}>>>>
+
+State 5: <AdvanceTime>
+/\ now = 2
+/\ holds = {1, 2, 3, 4}
+/\ intent = <<0, 0, 5, 4>>
+/\ announced = {3, 4}
+/\ snapshots = <<<<{1, 2, 3, 4}, {4}>>, <<{1, 2, 3, 4}, {3, 4}>>>>
+
+State 6: <Announce(2)>
+/\ now = 2
+/\ holds = {1, 2, 3, 4}
+/\ intent = <<0, 6, 5, 4>>
+/\ announced = {2, 3, 4}
+/\ snapshots = <<<<{1, 2, 3, 4}, {4}>>, <<{1, 2, 3, 4}, {3, 4}>>>>
+
+State 7: <AdvanceTime>
+/\ now = 3
+/\ holds = {1, 2, 3, 4}
+/\ intent = <<0, 6, 5, 4>>
+/\ announced = {2, 3, 4}
+/\ snapshots = <<<<{1, 2, 3, 4}, {3, 4}>>, <<{1, 2, 3, 4}, {2, 3, 4}>>>>
+
+State 8: <Announce(1)>
+/\ now = 3
+/\ holds = {1, 2, 3, 4}
+/\ intent = <<7, 6, 5, 4>>
+/\ announced = {1, 2, 3, 4}
+/\ snapshots = <<<<{1, 2, 3, 4}, {3, 4}>>, <<{1, 2, 3, 4}, {2, 3, 4}>>>>
+
+State 9: <AdvanceTime>
+/\ now = 4
+/\ holds = {1, 2, 3, 4}
+/\ intent = <<7, 6, 5, 4>>
+/\ announced = {1, 2, 3, 4}
+/\ snapshots = <<<<{1, 2, 3, 4}, {2, 3, 4}>>, <<{1, 2, 3, 4}, {1, 2, 3, 4}>>>>
+
+State 10: <Recheck(4)>
+/\ now = 4
+/\ holds = {1, 2, 3}
+/\ intent = <<7, 6, 5, 0>>
+/\ announced = {1, 2, 3, 4}
+/\ snapshots = <<<<{1, 2, 3, 4}, {2, 3, 4}>>, <<{1, 2, 3, 4}, {1, 2, 3, 4}>>>>
+
+State 11: <AdvanceTime>
+/\ now = 5
+/\ holds = {1, 2, 3}
+/\ intent = <<7, 6, 5, 0>>
+/\ announced = {1, 2, 3, 4}
+/\ snapshots = <<<<{1, 2, 3, 4}, {1, 2, 3, 4}>>, <<{1, 2, 3}, {1, 2, 3}>>>>
+
+State 12: <Recheck(3)>
+/\ now = 5
+/\ holds = {1, 2}
+/\ intent = <<7, 6, 0, 0>>
+/\ announced = {1, 2, 3, 4}
+/\ snapshots = <<<<{1, 2, 3, 4}, {1, 2, 3, 4}>>, <<{1, 2, 3}, {1, 2, 3}>>>>
+
+State 13: <AdvanceTime>
+/\ now = 6
+/\ holds = {1, 2}
+/\ intent = <<7, 6, 0, 0>>
+/\ announced = {1, 2, 3, 4}
+/\ snapshots = <<<<{1, 2, 3}, {1, 2, 3}>>, <<{1, 2}, {1, 2}>>>>
+
+State 14: <Recheck(2)>
+/\ now = 6
+/\ holds = {1}
+/\ intent = <<7, 0, 0, 0>>
+/\ announced = {1, 2, 3, 4}
+/\ snapshots = <<<<{1, 2, 3}, {1, 2, 3}>>, <<{1, 2}, {1, 2}>>>>
+
+State 15: <AdvanceTime>
+/\ now = 7
+/\ holds = {1}
+/\ intent = <<7, 0, 0, 0>>
+/\ announced = {1, 2, 3, 4}
+/\ snapshots = <<<<{1, 2}, {1, 2}>>, <<{1}, {1}>>>>
+
+State 16: <Recheck(1)>
+/\ now = 7
+/\ holds = {}
+/\ intent = <<0, 0, 0, 0>>
+/\ announced = {1, 2, 3, 4}
+/\ snapshots = <<<<{1, 2}, {1, 2}>>, <<{1}, {1}>>>>
+
