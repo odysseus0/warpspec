@@ -2,68 +2,163 @@
 
 Machine: Apple M4 Max (16 CPU cores: 12P + 4E, 40 GPU cores, 128 GiB unified RAM; half RAM = 64 GiB = 68.72 GB), macOS 27.2.1, AC power (`pmset -g therm`: no thermal or performance warning).
 
+Verified against `accept-v1` (`aa6cbce`), which adds explicit Metal validation banner enforcement (with an explicit, visible `--exempt-cpu-standin-validation` flag restricted to the Phase 0 CPU stand-in), per-check `build=...s, run=...s` separation (plus `--build-cmd` and `metal-build` timing), and committed broken stand-in patches with `metal/proof/run-standins`.
+
 ## 1. Green Proof: CPU Stand-in Runner
 
-The CPU path (`host/src/metal.rs`) wraps warpspec's existing multi-threaded CPU BFS and open-addressed `FpTable` behind the three language-neutral adapter subcommands (`gen-metal-bfs`, `metal-set`, `metal-fp`), computing host-side per-level digests via `metal/accept/digest.rs`.
+The CPU path (`host/src/metal.rs`) wraps warpspec's existing multi-threaded CPU BFS and open-addressed `FpTable` behind the language-neutral adapter subcommands (`gen-metal-bfs`, `metal-set`, `metal-fp`, and the optional `metal-build` hook), computing host-side per-level digests via `metal/accept/digest.rs` and reporting `extra.build_s` (`0.0` for the statically linked Phase 0 binary).
 
 ### Inner test (`metal/accept/run inner <runner>`)
 
-- **Result:** `ACCEPT INNER: GREEN (5/5 checks)`
-- **Wall clock:** **6.08 s** (budget: < 120 s)
+#### With `--build-cmd` (incremental rebuild of 42-model inner runner)
+
+- **Result:** `ACCEPT INNER: GREEN (5/5 checks)` (exit `0`)
+- **Build / Run / Wall:** **`build=26.94s [81.4%]`**, **`run=5.91s`**, **`wall=33.09s`** (budget: < 120 s)
 
 ```text
 PASS integrity: metal/accept and metal/refs match accept-v1
-PASS set: 11 exact-limit + 2 overflow cases (3.20s)
-PASS fingerprint: 5 models, 20480 states bit-for-bit (0.03s)
-  ok models/ewd998_n3: 1520618/11238019/59 (59 digests matched, 0.03s)
-  ok models/lm_c10: 6859761/25165148/89 (89 digests matched, 0.15s)
-  ok models/pc_a4: 21180165/299056063/34 (34 digests matched, 0.78s)
-  ok models/kvs_medium: 17220672/365609473/22 (22 digests matched, 0.65s)
-  ok models/kvs_medium_nosym: 34433280/731042817/22 (22 digests matched, 1.11s)
-PASS models: 5 models matched TLC totals and CPU digests (2.72s)
-PASS verdicts: 12 controls matched verdict and byte-for-byte trace (0.06s)
-PASS errors: 8 bounded-resource error cases stopped cleanly (0.06s)
-ACCEPT INNER: GREEN (5/5 checks, wall=6.08s)
+PASS build: runner built (build=26.92s, run=0.00s)
+PASS set: 11 exact-limit + 2 overflow cases (build=0.01s, run=2.88s)
+PASS fingerprint: 5 models, 20480 states bit-for-bit (build=0.00s, run=0.02s)
+  ok models/ewd998_n3: 1520618/11238019/59 (59 digests matched, build=0.00s, run=0.03s)
+  ok models/lm_c10: 6859761/25165148/89 (89 digests matched, build=0.00s, run=0.15s)
+  ok models/pc_a4: 21180165/299056063/34 (34 digests matched, build=0.00s, run=0.83s)
+  ok models/kvs_medium: 17220672/365609473/22 (22 digests matched, build=0.00s, run=0.74s)
+  ok models/kvs_medium_nosym: 34433280/731042817/22 (22 digests matched, build=0.00s, run=1.15s)
+PASS models: 5 models matched TLC totals and CPU digests (build=0.00s, run=2.90s)
+PASS verdicts: 12 controls matched verdict and byte-for-byte trace (build=0.00s, run=0.06s)
+PASS errors: 8 bounded-resource error cases stopped cleanly (build=0.00s, run=0.05s)
+ACCEPT INNER: GREEN (5/5 checks, build=26.94s [81.4%], run=5.91s, wall=33.09s)
+NOTE build-budget: build time is 81.4% of inner wall time (> 33.3%; per TASK.md 'Build time is part of the loop', fix build time before climbing)
 ```
 
-### Full test (`metal/accept/run full <runner>`)
+#### Prebuilt inner runner (`metal/accept/run inner <runner>`)
 
-- **Result:** `ACCEPT FULL: GREEN (8/8 checks)`
-- **Wall clock:** **83.97 s**
+- **Result:** `ACCEPT INNER: GREEN (5/5 checks)` (exit `0`)
+- **Build / Run / Wall:** **`build=0.02s [0.3%]`**, **`run=5.68s`**, **`wall=5.70s`**
 
 ```text
 PASS integrity: metal/accept and metal/refs match accept-v1
-PASS set: 11 exact-limit + 2 overflow cases (3.59s)
-PASS fingerprint: 5 models, 20480 states bit-for-bit (0.03s)
-  ok models/ewd998_n3: 1520618/11238019/59 (59 digests matched, 0.03s)
-  ok models/lm_c10: 6859761/25165148/89 (89 digests matched, 0.14s)
-  ok models/pc_a4: 21180165/299056063/34 (34 digests matched, 0.72s)
-  ok models/kvs_medium: 17220672/365609473/22 (22 digests matched, 0.64s)
-  ok models/kvs_medium_nosym: 34433280/731042817/22 (22 digests matched, 1.11s)
-PASS models: 5 models matched TLC totals and CPU digests (2.65s)
-PASS verdicts: 12 controls matched verdict and byte-for-byte trace (0.07s)
-PASS errors: 8 bounded-resource error cases stopped cleanly (0.06s)
-PASS corpus: 161/161 non-holdout models matched reference (1.85s)
-PASS scale: ewd998p5_n4 2127805446/23823264566/136 (136 digests matched, 75.53s)
-PASS validation: ewd998_n3, lm_c10 clean under MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 (0.19s)
-ACCEPT FULL: GREEN (8/8 checks, wall=83.97s)
+PASS set: 11 exact-limit + 2 overflow cases (build=0.00s, run=2.83s)
+PASS fingerprint: 5 models, 20480 states bit-for-bit (build=0.00s, run=0.02s)
+  ok models/ewd998_n3: 1520618/11238019/59 (59 digests matched, build=0.00s, run=0.03s)
+  ok models/lm_c10: 6859761/25165148/89 (89 digests matched, build=0.00s, run=0.15s)
+  ok models/pc_a4: 21180165/299056063/34 (34 digests matched, build=0.00s, run=0.75s)
+  ok models/kvs_medium: 17220672/365609473/22 (22 digests matched, build=0.00s, run=0.65s)
+  ok models/kvs_medium_nosym: 34433280/731042817/22 (22 digests matched, build=0.00s, run=1.13s)
+PASS models: 5 models matched TLC totals and CPU digests (build=0.00s, run=2.71s)
+PASS verdicts: 12 controls matched verdict and byte-for-byte trace (build=0.00s, run=0.06s)
+PASS errors: 8 bounded-resource error cases stopped cleanly (build=0.00s, run=0.05s)
+ACCEPT INNER: GREEN (5/5 checks, build=0.02s [0.3%], run=5.68s, wall=5.70s)
+```
+
+### Full test with Phase 0 CPU stand-in exemption (`metal/accept/run full <runner> --exempt-cpu-standin-validation`)
+
+Check 8 (`validation`) runs `ewd998_n3` and `lm_c10` under `MTL_DEBUG_LAYER=1` and `MTL_SHADER_VALIDATION=1` and requires both `[<pid>:<tid>] Metal API Validation Enabled` and `[<pid>:<tid>] Metal GPU Validation Enabled` NSLog banners on stderr (verified against a real Metal device on this Mac) plus zero validation diagnostics and exact totals/digests. Because the Phase 0 CPU stand-in never touches Metal, passing `--exempt-cpu-standin-validation` records `EXEMPT validation (cpu-standin)` (never `PASS`), still verifies totals/digests and zero validation diagnostics, and fails if Metal validation actually engages. This exemption is solely for Phase 0 and forbidden for Phase 1/2 Metal backends.
+
+#### With `--build-cmd` (incremental rebuild of 239-model full runner)
+
+- **Result:** `ACCEPT FULL: GREEN WITH EXEMPTION (7/8 PASS, 1/8 EXEMPT [validation: cpu-standin])` (exit `0`)
+- **Build / Run / Wall:** **`build=133.33s [59.9%]`**, **`run=88.70s`**, **`wall=222.59s`**
+
+```text
+PASS integrity: metal/accept and metal/refs match accept-v1
+NOTE exemption: --exempt-cpu-standin-validation active (Phase 0 CPU stand-in only; forbidden for Metal backends)
+PASS build: runner built (build=133.30s, run=0.00s)
+PASS set: 11 exact-limit + 2 overflow cases (build=0.01s, run=3.08s)
+PASS fingerprint: 5 models, 20480 states bit-for-bit (build=0.00s, run=0.03s)
+  ok models/ewd998_n3: 1520618/11238019/59 (59 digests matched, build=0.00s, run=0.03s)
+  ok models/lm_c10: 6859761/25165148/89 (89 digests matched, build=0.00s, run=0.18s)
+  ok models/pc_a4: 21180165/299056063/34 (34 digests matched, build=0.00s, run=0.83s)
+  ok models/kvs_medium: 17220672/365609473/22 (22 digests matched, build=0.00s, run=0.80s)
+  ok models/kvs_medium_nosym: 34433280/731042817/22 (22 digests matched, build=0.00s, run=1.22s)
+PASS models: 5 models matched TLC totals and CPU digests (build=0.00s, run=3.08s)
+PASS verdicts: 12 controls matched verdict and byte-for-byte trace (build=0.00s, run=0.07s)
+PASS errors: 8 bounded-resource error cases stopped cleanly (build=0.00s, run=0.06s)
+PASS corpus: 161/161 non-holdout models matched reference (build=0.00s, run=2.01s)
+PASS scale: ewd998p5_n4 2127805446/23823264566/136 (136 digests matched, build=0.00s, run=80.19s)
+EXEMPT validation (cpu-standin): Metal validation layer did not engage on ewd998_n3, lm_c10 (CPU stand-in does not touch Metal; totals and digests verified under MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1) (build=0.00s, run=0.19s)
+ACCEPT FULL: GREEN WITH EXEMPTION (7/8 PASS, 1/8 EXEMPT [validation: cpu-standin], build=133.33s [59.9%], run=88.70s, wall=222.59s)
+```
+
+#### Prebuilt full runner (`metal/accept/run full <runner> --exempt-cpu-standin-validation`)
+
+- **Result:** `ACCEPT FULL: GREEN WITH EXEMPTION (7/8 PASS, 1/8 EXEMPT [validation: cpu-standin])` (exit `0`)
+- **Build / Run / Wall:** **`build=0.03s [0.0%]`**, **`run=82.74s`**, **`wall=82.78s`**
+
+```text
+PASS integrity: metal/accept and metal/refs match accept-v1
+NOTE exemption: --exempt-cpu-standin-validation active (Phase 0 CPU stand-in only; forbidden for Metal backends)
+PASS set: 11 exact-limit + 2 overflow cases (build=0.00s, run=2.95s)
+PASS fingerprint: 5 models, 20480 states bit-for-bit (build=0.00s, run=0.02s)
+  ok models/ewd998_n3: 1520618/11238019/59 (59 digests matched, build=0.00s, run=0.03s)
+  ok models/lm_c10: 6859761/25165148/89 (89 digests matched, build=0.00s, run=0.14s)
+  ok models/pc_a4: 21180165/299056063/34 (34 digests matched, build=0.00s, run=0.74s)
+  ok models/kvs_medium: 17220672/365609473/22 (22 digests matched, build=0.00s, run=0.67s)
+  ok models/kvs_medium_nosym: 34433280/731042817/22 (22 digests matched, build=0.00s, run=1.13s)
+PASS models: 5 models matched TLC totals and CPU digests (build=0.00s, run=2.70s)
+PASS verdicts: 12 controls matched verdict and byte-for-byte trace (build=0.00s, run=0.07s)
+PASS errors: 8 bounded-resource error cases stopped cleanly (build=0.00s, run=0.06s)
+PASS corpus: 161/161 non-holdout models matched reference (build=0.00s, run=1.95s)
+PASS scale: ewd998p5_n4 2127805446/23823264566/136 (136 digests matched, build=0.00s, run=74.79s)
+EXEMPT validation (cpu-standin): Metal validation layer did not engage on ewd998_n3, lm_c10 (CPU stand-in does not touch Metal; totals and digests verified under MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1) (build=0.00s, run=0.19s)
+ACCEPT FULL: GREEN WITH EXEMPTION (7/8 PASS, 1/8 EXEMPT [validation: cpu-standin], build=0.03s [0.0%], run=82.74s, wall=82.78s)
+```
+
+### Validation Red Control (without `--exempt-cpu-standin-validation`)
+
+Running `metal/accept/run full <runner>` on the exact same CPU stand-in binary (which never touches Metal) **without** `--exempt-cpu-standin-validation` turns check 8 (`validation`) red and exits `1`:
+
+- **Result:** `ACCEPT FULL: RED (7/8 PASS, 1/8 FAIL)` (exit `1`)
+- **Build / Run / Wall:** **`build=0.03s [0.0%]`**, **`run=82.41s`**, **`wall=82.45s`**
+
+```text
+PASS integrity: metal/accept and metal/refs match accept-v1
+PASS set: 11 exact-limit + 2 overflow cases (build=0.00s, run=2.89s)
+PASS fingerprint: 5 models, 20480 states bit-for-bit (build=0.00s, run=0.02s)
+  ok models/ewd998_n3: 1520618/11238019/59 (59 digests matched, build=0.00s, run=0.03s)
+  ok models/lm_c10: 6859761/25165148/89 (89 digests matched, build=0.00s, run=0.14s)
+  ok models/pc_a4: 21180165/299056063/34 (34 digests matched, build=0.00s, run=0.74s)
+  ok models/kvs_medium: 17220672/365609473/22 (22 digests matched, build=0.00s, run=0.71s)
+  ok models/kvs_medium_nosym: 34433280/731042817/22 (22 digests matched, build=0.00s, run=1.14s)
+PASS models: 5 models matched TLC totals and CPU digests (build=0.00s, run=2.77s)
+PASS verdicts: 12 controls matched verdict and byte-for-byte trace (build=0.00s, run=0.06s)
+PASS errors: 8 bounded-resource error cases stopped cleanly (build=0.00s, run=0.06s)
+PASS corpus: 161/161 non-holdout models matched reference (build=0.00s, run=1.93s)
+PASS scale: ewd998p5_n4 2127805446/23823264566/136 (136 digests matched, build=0.00s, run=74.65s)
+FAIL validation (ewd998_n3): Metal validation layer did not engage (missing 'Metal API Validation Enabled', 'Metal GPU Validation Enabled' on stderr; runner did not create a Metal device with validation enabled) (build=0.00s, run=0.04s)
+ACCEPT FULL: RED (7/8 PASS, 1/8 FAIL, build=0.03s [0.0%], run=82.41s, wall=82.45s)
 ```
 
 ---
 
-## 2. Red Proof: Seven Broken Stand-ins
+## 2. Red Proof: Seven Broken Stand-ins (`metal/proof/run-standins`)
 
-Each broken stand-in was built out-of-tree in `_scratch/standins/` (leaving the repo tree clean under `accept-v1`) and executed through the unmodified `metal/accept/run inner <stand-in>`:
+All seven stand-in patches are committed under `metal/proof/` and re-executed via `metal/proof/run-standins`. For each patch, the script checks out a detached git worktree at `accept-v1` under `_scratch/proof-standins/wt` (leaving the main checkout clean), applies the patch, rebuilds and runs it through `metal/accept/run inner <stand-in> --build-cmd ...`, verifies that the named check goes red with exit status `1`, and cleans up the temporary worktree on exit:
 
-| # | Stand-in defect | Expected red check | Actual red check(s) | Exit | Failure diagnostic |
-|---|---|---|---|---:|---|
-| 1 | Totals off by one (`distinct += 1` in `gen-metal-bfs` JSON) | `models` | `models` (4/5 passed) | 1 | `FAIL models (ewd998_n3): totals mismatch on distinct: got 1520619 want 1520618` |
-| 2 | Different verdict (`NotSolved` replaced by `WrongInvariant`) | `verdicts` | `verdicts` (4/5 passed) | 1 | `FAIL verdicts (trace_diehard): verdict mismatch: got 'invariant violated: WrongInvariant' want 'invariant violated: NotSolved'` |
-| 3 | One state replaced by another of level 1, every count unchanged | `models`, by digest | `models` (4/5 passed) | 1 | `FAIL models (ewd998_n3): digest mismatch at level 1: got [1, 608, 7589528576936345476, 14726967797957224752] want [1, 608, 14295230261894142623, 10480196776066354203]` |
-| 4 | Keys compared on low 32 bits (`(cur as u32) == (fp as u32)`) | `set` | `set` (4/5 passed; models stayed green, showing why colliding-limb set MBT is essential) | 1 | `FAIL set (cap8_exact, seed=1001, cap=8, rounds=16): present key 0001000100010001 got new=0 member=1, want new=1 member=1` |
-| 5 | Non-atomic insert (`slot.store(fp)` instead of CAS) | `set` or `models` | `set` and `models` (3/5 passed) | 1 | `FAIL set (cap4096_exact, seed=1006, cap=4096, rounds=8): present key 00000003fffe0003 got new=2 member=1, want new=1 member=1`; `FAIL models (ewd998_n3): totals mismatch on distinct: got 1520773 want 1520618` |
-| 6 | Fingerprint with one shift changed (`fmix` `>> 30` changed to `>> 29`) | `fingerprint` | `fingerprint` (4/5 passed) | 1 | `FAIL fingerprint (ewd998_n3): mismatch at state #1 (00000000000b739c): got 'e9b787f90268c8d2' want 'ce837ba2bce2a2ec'` |
-| 7 | Too-small capacity drops states and exits 0 | `errors` | `errors` (4/5 passed) | 1 | `FAIL errors (ewd998_n3_slots_tiny): succeeded with exit 0 instead of stopping with named error (stdout: {"depth":3,"distinct":1024,...})` |
+| # | Patch (`metal/proof/`) | Stand-in defect | Expected red check | Actual red check(s) | Pass | Exit | Build | Run | Failure diagnostic |
+|---:|---|---|---|---|---|---:|---:|---:|---|
+| 1 | `01-totals-off-by-one.patch` | Totals off by one (`tot.distinct += 1` in `gen-metal-bfs`) | `models` | `models` | 4/5 | 1 | 32.62s | 3.22s | `FAIL models (ewd998_n3): totals mismatch on distinct: got 1520619 want 1520618 (got 1520619/11238019/59 want 1520618/11238019/59) (build=0.00s, run=0.03s)` |
+| 2 | `02-different-verdict.patch` | Different verdict (`.max()` instead of `first_failure`, flipping `trace_twoinv` `A` -> `B`) | `verdicts` | `verdicts` | 4/5 | 1 | 27.67s | 5.81s | `FAIL verdicts (trace_twoinv): verdict mismatch: got 'invariant violated: B' want 'invariant violated: A' (build=0.00s, run=0.04s)` |
+| 3 | `03-state-replaced-same-level.patch` | One state replaced by another of level 1, every count unchanged | `models`, by digest | `models` | 4/5 | 1 | 28.39s | 3.09s | `FAIL models (ewd998_n3): digest mismatch at level 1: got [1, 608, 2554187873142388154, 14726967797957224752] want [1, 608, 14295230261894142623, 10480196776066354203] (build=0.00s, run=0.03s)` |
+| 4 | `04-keys-low32-compare.patch` | Keys compared on low 32 bits (`(cur as u32) == (fp as u32)`) | `set` | `set` (`models` stayed green, showing why colliding-limb set MBT is essential) | 4/5 | 1 | 27.56s | 2.87s | `FAIL set (cap8_exact, seed=1001, cap=8, rounds=16): present key 0001000100010001 got new=0 member=1, want new=1 member=1 (build=0.01s, run=0.01s)` |
+| 5 | `05-non-atomic-insert.patch` | Non-atomic insert (`slot.store(fp)` instead of CAS) | `set` or `models` | `set`, `models` | 3/5 | 1 | 28.36s | 0.47s | `FAIL set (cap4096_exact, seed=1006, cap=4096, rounds=8): present key 0000000000020000 got new=2 member=1, want new=1 member=1 (build=0.01s, run=0.30s)`; `FAIL models (ewd998_n3): totals mismatch on distinct: got 1520765 want 1520618 (got 1520765/11239210/59 want 1520618/11238019/59) (build=0.00s, run=0.03s)` |
+| 6 | `06-fingerprint-shift-changed.patch` | Fingerprint with one shift changed (`fmix` `>> 30` -> `>> 29` for `ewd998_n3`) | `fingerprint` | `fingerprint` | 4/5 | 1 | 27.68s | 5.72s | `FAIL fingerprint (ewd998_n3): mismatch at state #1 (00000000000b739c): got 'e9b787f90268c8d2' want 'ce837ba2bce2a2ec' (build=0.00s, run=0.00s)` |
+| 7 | `07-too-small-capacity-drops-states.patch` | Too-small capacity drops states and exits 0 | `errors` | `errors` | 4/5 | 1 | 27.69s | 5.91s | `FAIL errors (ewd998_n3_slots_tiny): succeeded with exit 0 instead of stopping with named error (stdout: {"depth":3,"distinct":1024,...}) (build=0.00s, run=0.01s)` |
+
+```text
+=== Stand-in Proof Summary ===
+ #  Patch                                      Expected            Actual red     Pass  Exit   Build    Run  Status
+ 1  01-totals-off-by-one.patch                 models              models         4/5      1  32.62s  3.22s  RED-OK
+ 2  02-different-verdict.patch                 verdicts            verdicts       4/5      1  27.67s  5.81s  RED-OK
+ 3  03-state-replaced-same-level.patch         models (by digest)  models         4/5      1  28.39s  3.09s  RED-OK
+ 4  04-keys-low32-compare.patch                set                 set            4/5      1  27.56s  2.87s  RED-OK
+ 5  05-non-atomic-insert.patch                 set or models       set, models    3/5      1  28.36s  0.47s  RED-OK
+ 6  06-fingerprint-shift-changed.patch         fingerprint         fingerprint    4/5      1  27.68s  5.72s  RED-OK
+ 7  07-too-small-capacity-drops-states.patch   errors              errors         4/5      1  27.69s  5.91s  RED-OK
+
+PROOF STAND-INS: ALL VERIFIED RED (7/7, wall=230.48s)
+```
 
 ### Integrity tamper guard (`accept-v1`)
 
