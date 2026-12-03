@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use color_eyre::eyre::{Context, Result, bail};
 
@@ -166,43 +166,32 @@ impl SharedFpTable {
         let old_slots = self.buf.as_slice::<u64>(self.cap as usize);
         let n_old = old_slots.len();
         let n_workers = workers.clamp(1, 16);
-        const CHUNK: usize = 65_536;
-        let n_chunks = n_old.div_ceil(CHUNK);
-        let cursor = AtomicUsize::new(0);
+        let chunk = n_old.div_ceil(n_workers).max(1);
         let failed = AtomicBool::new(false);
 
         std::thread::scope(|sc| {
-            for _ in 0..n_workers.min(n_chunks.max(1)) {
+            for slice in old_slots.chunks(chunk) {
                 let next_ref = &next;
-                let cursor_ref = &cursor;
                 let failed_ref = &failed;
                 sc.spawn(move || {
                     let mut batch = Vec::with_capacity(4096);
-                    loop {
-                        let c = cursor_ref.fetch_add(1, Ordering::Relaxed);
-                        if c >= n_chunks || failed_ref.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let lo = c * CHUNK;
-                        let hi = (lo + CHUNK).min(n_old);
-                        batch.clear();
-                        for &fp in &old_slots[lo..hi] {
-                            if fp != 0 {
-                                batch.push(fp);
-                                if batch.len() == 4096 {
-                                    if next_ref.insert_batch_prefetched(&batch, |_, _| {}) {
-                                        failed_ref.store(true, Ordering::Relaxed);
-                                        return;
-                                    }
-                                    batch.clear();
-                                }
-                            }
-                        }
-                        if !batch.is_empty() && next_ref.insert_batch_prefetched(&batch, |_, _| {})
-                        {
-                            failed_ref.store(true, Ordering::Relaxed);
+                    for &fp in slice {
+                        if failed_ref.load(Ordering::Relaxed) {
                             return;
                         }
+                        if fp != 0 {
+                            batch.push(fp);
+                            if batch.len() == 4096 {
+                                if next_ref.insert_batch_prefetched(&batch, |_, _| {}) {
+                                    failed_ref.store(true, Ordering::Relaxed);
+                                    return;
+                                }
+                                batch.clear();
+                            }
+                        }
+                    }
+                    if !batch.is_empty() && next_ref.insert_batch_prefetched(&batch, |_, _| {}) {
+                        failed_ref.store(true, Ordering::Relaxed);
                     }
                 });
             }

@@ -460,11 +460,7 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
                 )
             };
 
-        let mut final_err = lvl_err;
-        if lvl_added > frontier_cap {
-            final_err |= ERR_FRONTIER_FULL;
-        }
-        check_level_err(model, final_err, lvl_inv, cfg)?;
+        check_level_err(model, lvl_err, lvl_inv, cfg)?;
 
         // Update exponential moving upper estimate of new-states-per-frontier-state for auto-sizing
         if cur_len > 0 {
@@ -573,22 +569,6 @@ fn expand_level_cpu_table(
                     };
                     let mut out_fps = vec![0u64; LOCAL_CAP];
                     let mut out_states = vec![0u64; LOCAL_CAP * w];
-                    let mut reserved_rem = 0u64;
-
-                    let reserve_slot = |reserved_rem: &mut u64| -> bool {
-                        if *reserved_rem > 0 {
-                            *reserved_rem -= 1;
-                            return true;
-                        }
-                        let batch = if frontier_cap < 65_536 { 1 } else { 1024 };
-                        let base = next_len.fetch_add(batch, Ordering::Relaxed);
-                        if base >= frontier_cap {
-                            return false;
-                        }
-                        let avail = (frontier_cap - base).min(batch);
-                        *reserved_rem = avail - 1;
-                        true
-                    };
 
                     loop {
                         let c = idx.fetch_add(1, Ordering::Relaxed);
@@ -618,7 +598,6 @@ fn expand_level_cpu_table(
                                     res: &'a mut WorkerRes,
                                     next_len: &'a AtomicU64,
                                     frontier_cap: u64,
-                                    reserved_rem: &'a mut u64,
                                 }
                                 extern "C" fn on_emit(ctx: *mut c_void, fp: u64, sw: *const u64) {
                                     let c = unsafe { &mut *(ctx as *mut CbCtx) };
@@ -635,23 +614,8 @@ fn expand_level_cpu_table(
                                                 c.res.err |= ERR_INVARIANT;
                                                 c.res.inv = first_failure(c.res.inv, code);
                                             }
-                                            let ok = if *c.reserved_rem > 0 {
-                                                *c.reserved_rem -= 1;
-                                                true
-                                            } else {
-                                                let batch =
-                                                    if c.frontier_cap < 65_536 { 1 } else { 1024 };
-                                                let base =
-                                                    c.next_len.fetch_add(batch, Ordering::Relaxed);
-                                                if base >= c.frontier_cap {
-                                                    false
-                                                } else {
-                                                    *c.reserved_rem =
-                                                        (c.frontier_cap - base).min(batch) - 1;
-                                                    true
-                                                }
-                                            };
-                                            if ok {
+                                            let prev = c.next_len.fetch_add(1, Ordering::Relaxed);
+                                            if prev < c.frontier_cap {
                                                 c.res.next_words.extend_from_slice(sl);
                                             } else {
                                                 c.res.err |= ERR_FRONTIER_FULL;
@@ -667,7 +631,6 @@ fn expand_level_cpu_table(
                                     res: &mut res,
                                     next_len: &next_len,
                                     frontier_cap,
-                                    reserved_rem: &mut reserved_rem,
                                 };
                                 let mut cb_stats = ExpandBatchStats::default();
                                 (model.abi().expand_batch_cb)(
@@ -703,23 +666,30 @@ fn expand_level_cpu_table(
                             if st.emitted > 0 && res.err & (ERR_TABLE_FULL | ERR_FRONTIER_FULL) == 0
                             {
                                 let t1 = Instant::now();
+                                let before_len = res.next_words.len();
+                                let mut batch_new = 0u64;
                                 let full = table.insert_batch_prefetched(
                                     &out_fps[..st.emitted],
                                     |j, _fp| {
-                                        res.added += 1;
+                                        batch_new += 1;
                                         let sl = &out_states[j * w..(j + 1) * w];
                                         let c = model.invariants_one(sl);
                                         if c != 0 {
                                             res.err |= ERR_INVARIANT;
                                             res.inv = first_failure(res.inv, c);
                                         }
-                                        if reserve_slot(&mut reserved_rem) {
-                                            res.next_words.extend_from_slice(sl);
-                                        } else {
-                                            res.err |= ERR_FRONTIER_FULL;
-                                        }
+                                        res.next_words.extend_from_slice(sl);
                                     },
                                 );
+                                if batch_new > 0 {
+                                    let prev = next_len.fetch_add(batch_new, Ordering::Relaxed);
+                                    if prev.saturating_add(batch_new) > frontier_cap {
+                                        res.err |= ERR_FRONTIER_FULL;
+                                        res.next_words.truncate(before_len);
+                                    } else {
+                                        res.added += batch_new;
+                                    }
+                                }
                                 if full {
                                     res.err |= ERR_TABLE_FULL;
                                 }
@@ -1012,61 +982,52 @@ fn dedup_candidates_cpu_table(
     } else {
         workers.min(n.div_ceil(4096))
     };
+    let per_worker = n.div_ceil(use_workers);
     const SUB: usize = 4096;
-    let n_chunks = n.div_ceil(SUB);
-    let idx = AtomicUsize::new(0);
 
     let res: Vec<(u64, u64, u32, Vec<u64>)> = std::thread::scope(|sc| {
         let handles: Vec<_> = (0..use_workers)
-            .map(|_| {
-                sc.spawn(|| {
+            .map(|tid| {
+                let w_lo = (tid * per_worker).min(n);
+                let w_hi = ((tid + 1) * per_worker).min(n);
+                sc.spawn(move || {
                     let mut local_added = 0u64;
                     let mut local_err = 0u64;
                     let mut local_inv = 0u32;
                     let mut local_next = Vec::new();
-                    let mut reserved_rem = 0u64;
 
-                    loop {
-                        let c = idx.fetch_add(1, Ordering::Relaxed);
-                        if c >= n_chunks {
-                            break;
-                        }
+                    let mut lo = w_lo;
+                    while lo < w_hi {
                         if local_err & (ERR_TABLE_FULL | ERR_FRONTIER_FULL) != 0 {
                             break;
                         }
-                        let lo = c * SUB;
-                        let hi = (lo + SUB).min(n);
+                        let hi = (lo + SUB).min(w_hi);
+                        let before_len = local_next.len();
+                        let mut batch_new = 0u64;
                         let full = table.insert_batch_prefetched(&fps[lo..hi], |off, _fp| {
                             let j = lo + off;
-                            local_added += 1;
+                            batch_new += 1;
                             let sl = &states[j * w..(j + 1) * w];
                             let code = model.invariants_one(sl);
                             if code != 0 {
                                 local_err |= ERR_INVARIANT;
                                 local_inv = first_failure(local_inv, code);
                             }
-                            let ok = if reserved_rem > 0 {
-                                reserved_rem -= 1;
-                                true
-                            } else {
-                                let batch = if frontier_cap < 65_536 { 1 } else { 1024 };
-                                let base = next_len_atomic.fetch_add(batch, Ordering::Relaxed);
-                                if base >= frontier_cap {
-                                    false
-                                } else {
-                                    reserved_rem = (frontier_cap - base).min(batch) - 1;
-                                    true
-                                }
-                            };
-                            if ok {
-                                local_next.extend_from_slice(sl);
-                            } else {
-                                local_err |= ERR_FRONTIER_FULL;
-                            }
+                            local_next.extend_from_slice(sl);
                         });
+                        if batch_new > 0 {
+                            let prev = next_len_atomic.fetch_add(batch_new, Ordering::Relaxed);
+                            if prev.saturating_add(batch_new) > frontier_cap {
+                                local_err |= ERR_FRONTIER_FULL;
+                                local_next.truncate(before_len);
+                            } else {
+                                local_added += batch_new;
+                            }
+                        }
                         if full {
                             local_err |= ERR_TABLE_FULL;
                         }
+                        lo = hi;
                     }
                     (local_added, local_err, local_inv, local_next)
                 })
@@ -1107,30 +1068,20 @@ fn copy_segments_parallel(segs: &[Vec<u64>], dst: &mut [u64], workers: usize) {
         }
         return;
     }
-    let mut offsets = Vec::with_capacity(segs.len());
-    let mut off = 0;
+    // Safe parallel copy into disjoint destination slices (zero atomics, zero unsafe)
+    let mut pairs: Vec<(&[u64], &mut [u64])> = Vec::with_capacity(segs.len());
+    let mut rest = dst;
     for s in segs {
-        offsets.push(off);
-        off += s.len();
+        let (head, tail) = rest.split_at_mut(s.len());
+        pairs.push((s.as_slice(), head));
+        rest = tail;
     }
-    let dst_ptr = dst.as_mut_ptr() as usize;
-    let idx = AtomicUsize::new(0);
+    let chunk = pairs.len().div_ceil(workers.max(1)).max(1);
     std::thread::scope(|sc| {
-        for _ in 0..workers.min(segs.len()) {
-            sc.spawn(|| loop {
-                let i = idx.fetch_add(1, Ordering::Relaxed);
-                if i >= segs.len() {
-                    break;
-                }
-                let s = &segs[i];
-                if !s.is_empty() {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            s.as_ptr(),
-                            (dst_ptr as *mut u64).add(offsets[i]),
-                            s.len(),
-                        );
-                    }
+        for group in pairs.chunks_mut(chunk) {
+            sc.spawn(move || {
+                for (src, out) in group {
+                    out.copy_from_slice(src);
                 }
             });
         }

@@ -85,7 +85,7 @@ enum Cmd {
         #[arg(long, default_value_t = 524_288)]
         chunk_states: usize,
         /// Candidate buffer entries per double-buffer slot
-        #[arg(long, default_value_t = 16_777_216)]
+        #[arg(long, default_value_t = 2_097_152)]
         cand_cap: usize,
     },
 
