@@ -175,7 +175,8 @@ extern "C" fn write_string_cb(ctx: *mut c_void, ptr: *const u8, len: usize) -> b
 
 fn decode_var(model: &LoadedModel, state: &[u64], var_idx: usize) -> Result<Val> {
     let mut b = Builder::default();
-    (model.abi().visit_var)(
+    let tabi = model.trace_abi()?;
+    (tabi.visit_var)(
         state.as_ptr(),
         var_idx,
         &mut b as *mut Builder as *mut c_void,
@@ -186,7 +187,8 @@ fn decode_var(model: &LoadedModel, state: &[u64], var_idx: usize) -> Result<Val>
 
 fn fmt_var(model: &LoadedModel, state: &[u64], var_idx: usize) -> Result<String> {
     let mut out = String::new();
-    let ok = (model.abi().fmt_var)(
+    let tabi = model.trace_abi()?;
+    let ok = (tabi.fmt_var)(
         state.as_ptr(),
         var_idx,
         &mut out as *mut String as *mut c_void,
@@ -200,7 +202,8 @@ fn fmt_var(model: &LoadedModel, state: &[u64], var_idx: usize) -> Result<String>
 
 fn fmt_state(model: &LoadedModel, state: &[u64]) -> Result<String> {
     let mut out = String::new();
-    let ok = (model.abi().fmt_state)(
+    let tabi = model.trace_abi()?;
+    let ok = (tabi.fmt_state)(
         state.as_ptr(),
         &mut out as *mut String as *mut c_void,
         write_string_cb,
@@ -375,7 +378,7 @@ fn expand_level(
     }
 }
 
-fn slot_between(model: &LoadedModel, from: &[u64], to: &[u64]) -> Option<u32> {
+fn slot_between(model: &LoadedModel, from: &[u64], to: &[u64]) -> Result<Option<u32>> {
     struct Ctx<'a> {
         to: &'a [u64],
         slot: Option<u32>,
@@ -389,9 +392,10 @@ fn slot_between(model: &LoadedModel, from: &[u64], to: &[u64]) -> Option<u32> {
             }
         }
     }
+    let tabi = model.trace_abi()?;
     let mut ctx = Ctx { to, slot: None };
-    (model.abi().traced_successors)(from.as_ptr(), &mut ctx as *mut Ctx as *mut c_void, cb);
-    ctx.slot
+    (tabi.traced_successors)(from.as_ptr(), &mut ctx as *mut Ctx as *mut c_void, cb);
+    Ok(ctx.slot)
 }
 
 pub fn reconstruct(
@@ -472,7 +476,7 @@ pub fn reconstruct(
     let mut slots = Vec::with_capacity(states.len().saturating_sub(1));
     for (j, win) in states.windows(2).enumerate() {
         slots.push(
-            slot_between(model, &win[0], &win[1])
+            slot_between(model, &win[0], &win[1])?
                 .ok_or_else(|| eyre!("no slot builds trace state {} from state {}", j + 2, j + 1))?,
         );
     }

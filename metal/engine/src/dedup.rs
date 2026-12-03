@@ -4,10 +4,11 @@
 //! wide-level Design A+ GPU read-only filter + CPU 64-bit CAS). Operates on 64-bit nonzero
 //! fingerprints (`0` = empty sentinel) with 64-bit indexing everywhere (> 4 GB safe).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use color_eyre::eyre::{Context, Result, bail};
@@ -17,6 +18,17 @@ use crate::metal_rt::{
 };
 
 pub const MAX_PROBE: u32 = 1 << 16;
+
+/// Returns true iff either 32-bit half of `fp` is zero.
+///
+/// S5 filter-soundness invariant: no key with a zero 32-bit half is ever written into the
+/// GPU-visible shared table buffer (`SharedFpTable::buf`). Such keys (~2^-31 of uniform 64-bit
+/// hashes, plus adversarial edge keys in `metal-set`) bypass the GPU read-only filter and are
+/// deduplicated exactly in `SharedFpTable::zero_half_side`, adding strictly 0 collisions.
+#[inline(always)]
+pub fn has_zero_half(fp: u64) -> bool {
+    (fp as u32) == 0 || ((fp >> 32) as u32) == 0
+}
 
 #[inline(always)]
 pub fn slot_of_u128(fp: u64, cap: u64) -> u64 {
@@ -70,10 +82,15 @@ pub fn checked_buf_bytes(entries: u64, words_per_entry: usize) -> Result<usize> 
 
 /// Shared unified-memory open-addressed 64-bit fingerprint hash table.
 /// Backed by a `StorageModeShared` `MTLBuffer` so both CPU cores (via 64-bit CAS) and the GPU
-/// (via lock-free read-only probe) access the exact same bytes with zero copy.
+/// (via explicit 32-bit atomic-half read-only loads) access the exact same bytes with zero copy.
+///
+/// S5 invariant: every non-empty slot in `buf` has BOTH 32-bit halves strictly nonzero, and
+/// transitions `(0, 0) -> (lo, hi)` at most once during a level. Keys with a zero 32-bit half
+/// live in `zero_half_side` (CPU-only, exact 64-bit bijection, 0 extra collisions).
 pub struct SharedFpTable {
     pub buf: SharedBuffer,
     pub cap: u64,
+    zero_half_side: Mutex<HashSet<u64>>,
 }
 
 impl SharedFpTable {
@@ -83,7 +100,11 @@ impl SharedFpTable {
         }
         let bytes = checked_buf_bytes(cap, 1)?;
         let buf = ctx.alloc_shared(bytes)?;
-        Ok(Self { buf, cap })
+        Ok(Self {
+            buf,
+            cap,
+            zero_half_side: Mutex::new(HashSet::new()),
+        })
     }
 
     #[inline(always)]
@@ -94,6 +115,9 @@ impl SharedFpTable {
     /// Inserts nonzero `fp` atomically (single 64-bit CAS); returns 0 = present, 1 = added, 2 = full.
     #[inline(always)]
     pub fn insert(&self, fp: u64) -> u32 {
+        if has_zero_half(fp) {
+            return self.insert_zero_half(fp);
+        }
         let slots = self.slots();
         let cap = self.cap;
         let probes = cap.min(MAX_PROBE as u64) as u32;
@@ -116,6 +140,23 @@ impl SharedFpTable {
             }
         }
         2
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_zero_half(&self, fp: u64) -> u32 {
+        if fp == 0 {
+            return 0;
+        }
+        let mut side = self.zero_half_side.lock().unwrap();
+        if side.contains(&fp) {
+            return 0;
+        }
+        if (side.len() as u64) >= self.cap {
+            return 2;
+        }
+        side.insert(fp);
+        1
     }
 
     /// Batch insert with ARM64 software prefetching (`PF = 24` ahead) to saturate memory-level
@@ -196,6 +237,8 @@ impl SharedFpTable {
         if failed {
             bail!("checker error: table full (rehash to {new_cap} slots failed)");
         }
+        let side = std::mem::take(&mut *self.zero_half_side.lock().unwrap());
+        *next.zero_half_side.lock().unwrap() = side;
         *self = next;
         Ok(())
     }
@@ -205,6 +248,9 @@ impl SharedFpTable {
     pub fn contains(&self, fp: u64) -> bool {
         if fp == 0 {
             return false;
+        }
+        if has_zero_half(fp) {
+            return self.zero_half_side.lock().unwrap().contains(&fp);
         }
         let slots = self.slots();
         let cap = self.cap;
@@ -224,6 +270,20 @@ impl SharedFpTable {
             }
         }
         false
+    }
+
+    /// Returns all keys currently stored in the visited set (main shared buffer + zero-half side set).
+    pub fn all_keys(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        for &k in self.buf.as_slice::<u64>(self.cap as usize) {
+            if k != 0 {
+                out.push(k);
+            }
+        }
+        for &k in self.zero_half_side.lock().unwrap().iter() {
+            out.push(k);
+        }
+        out
     }
 }
 

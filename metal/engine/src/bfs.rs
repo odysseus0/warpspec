@@ -12,8 +12,10 @@
 //! When `--slots` / `--frontier` are omitted, both structures size automatically from unified
 //! RAM (`recommendedMaxWorkingSetSize`) and grow at the BFS level barrier from observed growth.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
 use color_eyre::eyre::{Report, Result, bail};
@@ -27,6 +29,11 @@ use crate::metal_rt::{
 use crate::model_abi::{ExpandBatchStats, LoadedModel};
 use crate::profiler::{LevelProfile, Phase, Profiler, SignpostGuard};
 use crate::trace::{self, InvFailure};
+use crate::verify::{
+    COV_SAMPLE_CAP, COV_TARGET_K_DEFAULT, RAND_REC_CAP, RuntimeChecker, S3Report, VerifyMode,
+    ensure_s3_verified, load_level_snapshot, save_level_snapshot, verify_gpu_host_digest,
+    verify_shadow_chunk,
+};
 
 pub const ERR_INVARIANT: u64 = 1;
 pub const ERR_FRONTIER_FULL: u64 = 2;
@@ -78,6 +85,14 @@ pub struct BfsConfig {
     pub chunk_states: usize,
     /// Candidate buffer capacity (entries per double-buffer slot).
     pub cand_cap: usize,
+    /// Runtime verification mode (Default S4, Shadow S6, or Off for R3 overhead ablation).
+    pub verify_mode: VerifyMode,
+    /// Force re-running S3 build-time verification even if a cached stamp exists.
+    pub force_build_check: bool,
+    /// Print human-readable S3/S4 verification summary to stderr.
+    pub verify_report: bool,
+    /// Optional directory to save a failing level snapshot for deterministic replay.
+    pub save_failing_level: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -300,10 +315,24 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
     // Lazily compiled Metal pipelines & double-buffered candidate slots (only materialized on first wide level)
     let mut pipes_opt: Option<ModelPipelines> = None;
     let mut gpu_slots: Option<[(SharedBuffer, SharedBuffer, SharedBuffer, SharedBuffer); 2]> = None;
+    let mut checker_opt: Option<RuntimeChecker> = None;
+    let mut s3_report: Option<S3Report> = None;
+    let mut gpu_host_digests_checked = 0u64;
     let mut shader_build_s = 0.0f64;
     let cand_cap = cfg.cand_cap.max(65_536);
     let tg_size = 256usize;
     let max_tgs = cfg.chunk_states.div_ceil(tg_size).max(1);
+    let digests_on = cfg.digests || cfg.verify_mode == VerifyMode::Shadow;
+    let run_nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u64, |d| d.as_nanos() as u64);
+
+    if cfg.force_build_check && !cfg.inline {
+        let (p, bs) = ctx.compile_model_pipelines(&model.source_text, &model.source_hash)?;
+        shader_build_s += bs;
+        s3_report = Some(ensure_s3_verified(ctx, model, &p, true)?);
+        pipes_opt = Some(p);
+    }
 
     let start = Instant::now();
     let mut tot = Totals::default();
@@ -339,8 +368,20 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
     tot.distinct += cur_len as u64;
 
     let mut per_level: Vec<[u64; 4]> = Vec::new();
+    let mut sampled_level_fps: HashMap<u64, u64> = HashMap::new();
     let mut est_new_per_state: f64 = 32.0;
     let mut ram_warned = false;
+
+    let maybe_save_fail =
+        |depth: u64, table: &SharedFpTable, cur_buf: &SharedBuffer, cur_len: usize| {
+            if let Some(dir) = &cfg.save_failing_level {
+                let words = cur_buf.as_slice::<u64>(cur_len * w);
+                match save_level_snapshot(dir, &model.name, depth, w, table, words) {
+                    Ok(p) => eprintln!("saved failing level snapshot to {}", p.display()),
+                    Err(se) => eprintln!("failed to save level snapshot: {se}"),
+                }
+            }
+        };
 
     while cur_len > 0 {
         // Level-barrier table growth up to `slots_cap` (`--slots` cap or auto RAM budget)
@@ -370,34 +411,90 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
             }
         }
 
-        let level_sg = SignpostGuard::begin(Phase::Level, tot.depth, cur_len as u64);
+        let depth_idx = tot.depth;
+        let level_sg = SignpostGuard::begin(Phase::Level, depth_idx, cur_len as u64);
         let t_lvl = Instant::now();
 
+        // Always-on cheap bookkeeping assertion 1: frontier buffer bounds
+        let cur_bytes = cur_len
+            .checked_mul(w)
+            .and_then(|x| x.checked_mul(8))
+            .ok_or_else(|| color_eyre::eyre::eyre!("checker error: frontier byte count overflow"))?;
+        if cur_bytes > cur_buf.alloc_bytes {
+            bail!(
+                "checker error: bookkeeping assertion failed at depth {depth_idx}: frontier bytes ({cur_bytes}) exceed buffer allocation ({})",
+                cur_buf.alloc_bytes
+            );
+        }
+
+        // Always-on cheap bookkeeping assertion 2: sampled fingerprints present in visited table
+        // and appear in ONE BFS level only.
+        {
+            let cur_slice = cur_buf.as_slice::<u64>(cur_len * w);
+            let sample_n = cur_len.min(64);
+            let step = (cur_len / sample_n).max(1);
+            for k in 0..sample_n {
+                let idx = (k * step).min(cur_len - 1);
+                let fp = model.fingerprint_one(&cur_slice[idx * w..(idx + 1) * w]);
+                if !table.contains(fp) {
+                    maybe_save_fail(depth_idx, &table, &cur_buf, cur_len);
+                    bail!(
+                        "checker error: bookkeeping assertion failed at depth {depth_idx}: frontier state #{idx} fp {:016x} missing from visited table",
+                        fp
+                    );
+                }
+                if let Some(&prev_depth) = sampled_level_fps.get(&fp)
+                    && prev_depth != depth_idx
+                {
+                    maybe_save_fail(depth_idx, &table, &cur_buf, cur_len);
+                    bail!(
+                        "checker error: bookkeeping assertion failed: fingerprint {:016x} appeared in both depth {prev_depth} and depth {depth_idx}",
+                        fp
+                    );
+                }
+                sampled_level_fps.insert(fp, depth_idx);
+            }
+        }
+
         let mut digest_ms = 0.0;
-        if cfg.digests {
-            let d_sg = SignpostGuard::begin(Phase::Digest, tot.depth, cur_len as u64);
+        let mut host_digest = [depth_idx, 0, 0, 0];
+        if digests_on {
+            let d_sg = SignpostGuard::begin(Phase::Digest, depth_idx, cur_len as u64);
             let td = Instant::now();
             let cur_slice = cur_buf.as_slice::<u64>(cur_len * w);
-            let d = model.digest_words(tot.depth, cur_slice, workers);
-            per_level.push(d);
+            host_digest = model.digest_words(depth_idx, cur_slice, workers);
+            per_level.push(host_digest);
             digest_ms = td.elapsed().as_secs_f64() * 1e3;
             d_sg.finish(cur_len as u64);
         }
 
-        let depth_idx = tot.depth;
         tot.depth += 1;
         tot.widest = tot.widest.max(cur_len as u64);
 
         let use_gpu = gpu_allowed && cur_len >= cfg.gpu_min_width;
 
+        if use_gpu && pipes_opt.is_none() {
+            let (p, bs) = ctx.compile_model_pipelines(&model.source_text, &model.source_hash)?;
+            shader_build_s += bs;
+            s3_report = Some(ensure_s3_verified(ctx, model, &p, cfg.force_build_check)?);
+            pipes_opt = Some(p);
+        }
+
+        // Always-on when digests enabled and GPU pipeline is active: GPU-side and host-side digests agree.
+        if digests_on
+            && let Some(pipes) = pipes_opt.as_ref()
+        {
+            if let Err(e) =
+                verify_gpu_host_digest(ctx, pipes, &cur_buf, cur_len, depth_idx, host_digest)
+            {
+                maybe_save_fail(depth_idx, &table, &cur_buf, cur_len);
+                return Err(e);
+            }
+            gpu_host_digests_checked += 1;
+        }
+
         let (lvl_gen_all, lvl_gen_in, lvl_added, lvl_err, lvl_inv, lvl_next_segs, prof) =
             if use_gpu {
-                if pipes_opt.is_none() {
-                    let (p, bs) =
-                        ctx.compile_model_pipelines(&model.source_text, &model.source_hash)?;
-                    shader_build_s += bs;
-                    pipes_opt = Some(p);
-                }
                 if gpu_slots.is_none() {
                     let ta = Instant::now();
                     let alloc_slot = || -> Result<_> {
@@ -412,8 +509,20 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
                     alloc_s += ta.elapsed().as_secs_f64();
                 }
                 let pipes = pipes_opt.as_ref().unwrap();
+                if checker_opt.is_none() {
+                    let ta = Instant::now();
+                    checker_opt = Some(RuntimeChecker::new(
+                        ctx,
+                        w,
+                        &pipes.translated,
+                        cfg.verify_mode,
+                        COV_TARGET_K_DEFAULT,
+                    )?);
+                    alloc_s += ta.elapsed().as_secs_f64();
+                }
                 let slots_pair = gpu_slots.as_mut().unwrap();
-                expand_level_gpu_cpu(
+                let checker = checker_opt.as_mut().unwrap();
+                let res = match expand_level_gpu_cpu(
                     ctx,
                     pipes,
                     model,
@@ -421,13 +530,34 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
                     &cur_buf,
                     cur_len,
                     slots_pair,
+                    checker,
                     cand_cap,
                     cfg.chunk_states,
                     ro_filter,
                     workers,
                     frontier_cap,
                     depth_idx,
-                )?
+                    start.elapsed().as_secs_f64(),
+                    run_nonce,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        maybe_save_fail(depth_idx, &table, &cur_buf, cur_len);
+                        return Err(e);
+                    }
+                };
+                // Drain coverage-first samples captured on this level while `cur_buf` still holds this frontier
+                if let Err(e) = checker.drain_cov_samples(
+                    ctx,
+                    pipes,
+                    model,
+                    cur_buf.as_slice::<u64>(cur_len * w),
+                    depth_idx,
+                ) {
+                    maybe_save_fail(depth_idx, &table, &cur_buf, cur_len);
+                    return Err(e);
+                }
+                res
             } else {
                 expand_level_cpu_table(
                     model,
@@ -441,6 +571,31 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
                 )
             };
 
+        let next_len: usize = lvl_next_segs.iter().map(|v| v.len() / w).sum();
+
+        // Always-on cheap per-level bookkeeping assertions (when no checker error truncated the level)
+        if lvl_err == 0 && lvl_added <= frontier_cap {
+            if (next_len as u64) != lvl_added {
+                maybe_save_fail(depth_idx, &table, &cur_buf, cur_len);
+                bail!(
+                    "checker error: bookkeeping assertion failed at depth {depth_idx}: new inserts ({lvl_added}) != next level count ({next_len})"
+                );
+            }
+            if lvl_gen_all < lvl_gen_in {
+                maybe_save_fail(depth_idx, &table, &cur_buf, cur_len);
+                bail!(
+                    "checker error: bookkeeping assertion failed at depth {depth_idx}: gen_all ({lvl_gen_all}) < gen_in ({lvl_gen_in})"
+                );
+            }
+            if lvl_gen_in < prof.dropped_filter.saturating_add(lvl_added) {
+                maybe_save_fail(depth_idx, &table, &cur_buf, cur_len);
+                bail!(
+                    "checker error: bookkeeping assertion failed at depth {depth_idx}: gen_in ({lvl_gen_in}) < dropped_filter ({}) + added ({lvl_added})",
+                    prof.dropped_filter
+                );
+            }
+        }
+
         check_level_err(model, lvl_err, lvl_inv, lvl_added, frontier_cap, cfg)?;
 
         // Update exponential moving upper estimate of new-states-per-frontier-state for level-barrier growth
@@ -451,7 +606,6 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
 
         // Copy per-worker new state vectors into contiguous `next_buf` shared Metal buffer
         let t_ho = Instant::now();
-        let next_len: usize = lvl_next_segs.iter().map(|v| v.len() / w).sum();
         if next_len > 0 {
             ensure_frontier_buf(ctx, &mut next_buf, next_len, w)?;
             copy_segments_parallel(
@@ -484,7 +638,56 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
     let secs = start.elapsed().as_secs_f64();
     profiler.print_stderr();
 
+    let s4_json = checker_opt
+        .as_ref()
+        .zip(pipes_opt.as_ref())
+        .map(|(ch, pipes)| ch.report_json(&pipes.translated, secs));
+
+    if cfg.profile || cfg.verify_report {
+        if let Some(ref rep) = s3_report {
+            eprintln!(
+                "verify[S3]: model={} checked_states={} checked_actions={} slots_both_ways={}/{} cached={} ms={:.1}",
+                rep.model,
+                rep.checked_states,
+                rep.checked_actions,
+                rep.slots_both_ways,
+                rep.slots_total,
+                rep.cached,
+                rep.elapsed_ms
+            );
+        }
+        if let Some(ref s4) = s4_json {
+            eprintln!(
+                "verify[S4]: mode={} actions={}/{} branches={}/{} cov_samples={} rand_samples={} dropped_checked={} sample_rate={:.5} cost={:.2}% ({:.3}s) never_fired_actions={} never_fired_branches={}",
+                s4["mode"].as_str().unwrap_or("?"),
+                s4["actions_checked"],
+                s4["actions_total"],
+                s4["branch_outcomes_checked"],
+                s4["branch_outcomes_total"],
+                s4["cov_samples_checked"],
+                s4["rand_samples_checked"],
+                s4["dropped_checked"],
+                s4["sample_rate"].as_f64().unwrap_or(0.0),
+                s4["check_cost_pct"].as_f64().unwrap_or(0.0),
+                s4["check_cost_s"].as_f64().unwrap_or(0.0),
+                s4["actions_never_fired_count"],
+                s4["branch_outcomes_never_fired_count"],
+            );
+        }
+    }
+
     let total_build_s = model.dylib_build_s + shader_build_s;
+    let mut verify_json = json!({
+        "mode": cfg.verify_mode.as_str(),
+        "gpu_host_digests_checked": gpu_host_digests_checked,
+    });
+    if let Some(ref rep) = s3_report {
+        verify_json["s3"] = json!(rep);
+    }
+    if let Some(s4) = s4_json {
+        verify_json["s4"] = s4;
+    }
+
     let mut extra = json!({
         "strategy": cfg.strategy.as_str(),
         "device": ctx.device_name,
@@ -494,8 +697,9 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
         "alloc_s": alloc_s,
         "build_s": total_build_s,
         "inline": cfg.inline,
+        "verify": verify_json,
     });
-    if cfg.digests {
+    if digests_on {
         extra["levels"] = json!(per_level);
     }
     Ok(format_summary(model, &tot, secs, extra))
@@ -755,12 +959,15 @@ fn expand_level_gpu_cpu(
     cur_buf: &SharedBuffer,
     cur_len: usize,
     slots: &mut [(SharedBuffer, SharedBuffer, SharedBuffer, SharedBuffer); 2],
+    checker: &mut RuntimeChecker,
     cand_cap: usize,
     chunk_states: usize,
     ro_filter: bool,
     workers: usize,
     frontier_cap: u64,
     depth: u64,
+    elapsed_bfs_s: f64,
+    run_nonce: u64,
 ) -> Result<(u64, u64, u64, u64, u32, Vec<Vec<u64>>, LevelProfile)> {
     let w = model.w();
     let tg_size = 256usize;
@@ -780,7 +987,12 @@ fn expand_level_gpu_cpu(
     let mut span = chunk_states.min(cur_len).max(1);
     let mut ok_streak = 0u32;
 
-    let launch_chunk = |slot: &mut (SharedBuffer, SharedBuffer, SharedBuffer, SharedBuffer),
+    let sample_mask = checker.sample_mask_for_level(cur_len, elapsed_bfs_s);
+    let sample_seed = run_nonce ^ depth.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+
+    let launch_chunk = |slot_idx: usize,
+                        slot: &mut (SharedBuffer, SharedBuffer, SharedBuffer, SharedBuffer),
+                        checker: &mut RuntimeChecker,
                         base: usize,
                         count: usize|
      -> Result<(
@@ -788,6 +1000,7 @@ fn expand_level_gpu_cpu(
         usize,
     )> {
         slot.2.as_mut_slice::<u32>(1)[0] = 0;
+        checker.reset_slot_rand_len(slot_idx);
         let n_tgs = count.div_ceil(tg_size).max(1);
         let params = ExpandParams {
             base: base as u64,
@@ -795,7 +1008,13 @@ fn expand_level_gpu_cpu(
             cand_cap: cand_cap as u64,
             table_cap: table.cap,
             filter_mode: u32::from(ro_filter),
-            _pad: 0,
+            cov_enabled: checker.cov_enabled_flag(),
+            cov_words: checker.cov_words as u32,
+            cov_target_k: checker.cov_target_k,
+            cov_sample_cap: COV_SAMPLE_CAP as u32,
+            rand_sample_cap: RAND_REC_CAP as u32,
+            sample_mask,
+            sample_seed,
         };
         let cb = ctx.dispatch_threadgroups_async(
             pipes.expand_emit_pipe.as_ref(),
@@ -809,6 +1028,13 @@ fn expand_level_gpu_cpu(
                 bind_buffer(enc, &slot.3, 0, 4);
                 bind_buffer(enc, &table.buf, 0, 5);
                 bind_bytes(enc, &params, 6);
+                bind_buffer(enc, &checker.cov_need_buf, 0, 7);
+                bind_buffer(enc, &checker.cov_claimed_buf, 0, 8);
+                bind_buffer(enc, &checker.cov_sample_states_buf, 0, 9);
+                bind_buffer(enc, &checker.cov_sample_len_buf, 0, 10);
+                bind_buffer(enc, &checker.rand_recs_bufs[slot_idx], 0, 11);
+                bind_buffer(enc, &checker.rand_states_bufs[slot_idx], 0, 12);
+                bind_buffer(enc, &checker.rand_rec_len_bufs[slot_idx], 0, 13);
             },
         )?;
         Ok((cb, n_tgs))
@@ -825,10 +1051,12 @@ fn expand_level_gpu_cpu(
 
     if pos < cur_len {
         let count = span.min(cur_len - pos);
-        let (cb, n_tgs) = launch_chunk(&mut slots[0], pos, count)?;
+        let (cb, n_tgs) = launch_chunk(0, &mut slots[0], checker, pos, count)?;
         pending = Some((0, pos, count, cb, n_tgs));
         pos += count;
     }
+
+    let cur_words = cur_buf.as_slice::<u64>(cur_len * w);
 
     while let Some((s_idx, c_base, c_count, cb, n_tgs)) = pending.take() {
         let lw_sg = SignpostGuard::begin(Phase::LaunchWait, depth, c_count as u64);
@@ -861,7 +1089,7 @@ fn expand_level_gpu_cpu(
                 span = (c_count / 2).max(1);
                 pos = c_base;
                 let retry_count = span.min(cur_len - pos);
-                let (rcb, rn_tgs) = launch_chunk(&mut slots[s_idx], pos, retry_count)?;
+                let (rcb, rn_tgs) = launch_chunk(s_idx, &mut slots[s_idx], checker, pos, retry_count)?;
                 pending = Some((s_idx, pos, retry_count, rcb, rn_tgs));
                 pos += retry_count;
                 continue;
@@ -870,7 +1098,7 @@ fn expand_level_gpu_cpu(
                 let (ga1, gi1, ad1, e1, i1, segs1, _) = expand_level_cpu_table(
                     model,
                     table,
-                    &cur_buf.as_slice::<u64>(cur_len * w)[c_base * w..(c_base + 1) * w],
+                    &cur_words[c_base * w..(c_base + 1) * w],
                     1,
                     false,
                     1,
@@ -885,7 +1113,7 @@ fn expand_level_gpu_cpu(
                 all_segs.extend(segs1);
                 if pos < cur_len {
                     let count = span.min(cur_len - pos);
-                    let (ncb, nn_tgs) = launch_chunk(&mut slots[s_idx], pos, count)?;
+                    let (ncb, nn_tgs) = launch_chunk(s_idx, &mut slots[s_idx], checker, pos, count)?;
                     pending = Some((s_idx, pos, count, ncb, nn_tgs));
                     pos += count;
                 }
@@ -899,6 +1127,34 @@ fn expand_level_gpu_cpu(
             ok_streak = 0;
         }
 
+        checker.total_gpu_states += c_count as u64;
+
+        // S4 live random sample & dropped-candidate verification BEFORE this chunk's CPU dedup
+        // (table is quiescent and holds everything visible to this chunk, without this chunk's new keys).
+        checker.verify_chunk_rand_samples(model, table, cur_words, s_idx, depth)?;
+
+        // S6 full shadow mode: CPU re-expands every state in this chunk and verifies complete equivalence.
+        if checker.mode == VerifyMode::Shadow {
+            let t_sh = Instant::now();
+            let fps_slice = slots[s_idx].0.as_slice::<u64>(raw_len);
+            let states_slice = slots[s_idx].1.as_slice::<u64>(raw_len * w);
+            verify_shadow_chunk(
+                model,
+                table,
+                cur_words,
+                c_base,
+                c_count,
+                fps_slice,
+                states_slice,
+                c_ga,
+                c_gi,
+                c_err,
+                workers,
+                depth,
+            )?;
+            checker.check_time_s += t_sh.elapsed().as_secs_f64();
+        }
+
         gen_all += c_ga;
         gen_in += c_gi;
         drop_filt += c_df;
@@ -908,7 +1164,8 @@ fn expand_level_gpu_cpu(
         let other_slot = 1 - s_idx;
         if pos < cur_len {
             let next_count = span.min(cur_len - pos);
-            let (ncb, nn_tgs) = launch_chunk(&mut slots[other_slot], pos, next_count)?;
+            let (ncb, nn_tgs) =
+                launch_chunk(other_slot, &mut slots[other_slot], checker, pos, next_count)?;
             pending = Some((other_slot, pos, next_count, ncb, nn_tgs));
             pos += next_count;
         }
@@ -955,6 +1212,132 @@ fn expand_level_gpu_cpu(
         total_ms: 0.0,
     };
     Ok((gen_all, gen_in, added, err, inv, all_segs, prof))
+}
+
+/// Deterministically replay a saved failing level snapshot `iters` times on GPU and compare both
+/// iteration-to-iteration stability and exact parity with CPU expansion.
+pub fn replay_level_snapshot(
+    ctx: &MetalContext,
+    model: &LoadedModel,
+    snap_path: &Path,
+    iters: usize,
+    threads: usize,
+    ro_filter: bool,
+) -> Result<Value> {
+    let snap = load_level_snapshot(snap_path)?;
+    let w = model.w();
+    if snap.w != w {
+        bail!(
+            "snapshot word width ({}) does not match model {} (W={})",
+            snap.w,
+            model.name,
+            w
+        );
+    }
+    let cur_len = snap.cur_words.len() / w;
+    let workers = threads.max(1);
+    let (pipes, _) = ctx.compile_model_pipelines(&model.source_text, &model.source_hash)?;
+    let _s3 = ensure_s3_verified(ctx, model, &pipes, false)?;
+
+    // 1. Reference CPU expansion on this exact snapshot
+    let cpu_table = SharedFpTable::new(ctx, snap.table_cap)?;
+    for &k in &snap.table_keys {
+        let _ = cpu_table.insert(k);
+    }
+    let (cpu_ga, cpu_gi, cpu_added, cpu_err, cpu_inv, cpu_segs, _) = expand_level_cpu_table(
+        model,
+        &cpu_table,
+        &snap.cur_words,
+        cur_len,
+        false,
+        workers,
+        u64::MAX / 2,
+        snap.depth,
+    );
+    let cpu_next_len: usize = cpu_segs.iter().map(|v| v.len() / w).sum();
+    let mut cpu_next = vec![0u64; cpu_next_len * w];
+    copy_segments_parallel(&cpu_segs, &mut cpu_next, workers);
+    let cpu_digest = model.digest_words(snap.depth + 1, &cpu_next, workers);
+
+    // 2. Replay `iters` times through the GPU+CPU Design A+ pipeline
+    let mut cur_buf = ctx.alloc_shared((cur_len * w * 8).max(64))?;
+    if !snap.cur_words.is_empty() {
+        cur_buf
+            .as_mut_slice::<u64>(cur_len * w)
+            .copy_from_slice(&snap.cur_words);
+    }
+    let cand_cap = 2_097_152usize;
+    let chunk_states = 524_288usize;
+    let max_tgs = chunk_states.div_ceil(256).max(1);
+    let alloc_slot = || -> Result<_> {
+        Ok((
+            ctx.alloc_shared(cand_cap * 8)?,
+            ctx.alloc_shared(cand_cap * w * 8)?,
+            ctx.alloc_shared(64)?,
+            ctx.alloc_shared(max_tgs * size_of::<TgStats>())?,
+        ))
+    };
+    let mut slots_pair = [alloc_slot()?, alloc_slot()?];
+
+    let n_iters = iters.max(1);
+    for it in 0..n_iters {
+        let table = SharedFpTable::new(ctx, snap.table_cap)?;
+        for &k in &snap.table_keys {
+            let _ = table.insert(k);
+        }
+        let mut checker = RuntimeChecker::new(
+            ctx,
+            w,
+            &pipes.translated,
+            VerifyMode::Default,
+            COV_TARGET_K_DEFAULT,
+        )?;
+        let (ga, gi, added, err, inv, segs, _) = expand_level_gpu_cpu(
+            ctx,
+            &pipes,
+            model,
+            &table,
+            &cur_buf,
+            cur_len,
+            &mut slots_pair,
+            &mut checker,
+            cand_cap,
+            chunk_states,
+            ro_filter,
+            workers,
+            u64::MAX / 2,
+            snap.depth,
+            0.0,
+            it as u64,
+        )?;
+        checker.drain_cov_samples(ctx, &pipes, model, &snap.cur_words, snap.depth)?;
+
+        let next_len: usize = segs.iter().map(|v| v.len() / w).sum();
+        let mut next_words = vec![0u64; next_len * w];
+        copy_segments_parallel(&segs, &mut next_words, workers);
+        let gpu_digest = model.digest_words(snap.depth + 1, &next_words, workers);
+
+        if (ga, gi, added, err, inv, gpu_digest)
+            != (cpu_ga, cpu_gi, cpu_added, cpu_err, cpu_inv, cpu_digest)
+        {
+            bail!(
+                "checker error: replay mismatch on iter {it} at depth {}: GPU(ga={ga}, gi={gi}, added={added}, err={err:#x}, inv={inv}, digest={gpu_digest:?}) vs CPU(ga={cpu_ga}, gi={cpu_gi}, added={cpu_added}, err={cpu_err:#x}, inv={cpu_inv}, digest={cpu_digest:?})",
+                snap.depth
+            );
+        }
+    }
+
+    Ok(json!({
+        "model": model.name,
+        "depth": snap.depth,
+        "cur_states": cur_len,
+        "table_keys": snap.table_keys.len(),
+        "iters": n_iters,
+        "next_states": cpu_next_len,
+        "next_digest": cpu_digest,
+        "cpu_parity": true,
+        "all_iters_identical": true,
+    }))
 }
 
 fn dedup_candidates_cpu_table(

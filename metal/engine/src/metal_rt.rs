@@ -3,8 +3,9 @@
 //! Provides:
 //! - `MetalContext` (`MTLCreateSystemDefaultDevice`, command queue, device properties)
 //! - `SharedBuffer` (zero-copy `MTLStorageModeShared` buffer supporting >4 GB with 64-bit indexing)
-//! - `ModelPipelines` (content-addressed MSL translation + `MTLBinaryArchive` disk cache)
-//! - `UtilityPipelines` (microbenchmark & GPU radix-sort/scan kernels)
+//! - `ModelPipelines` (content-addressed MSL translation + `MTLBinaryArchive` disk cache +
+//!   S3/S4/digest compute pipelines; omits bench kernel unless `compile_bench_pipeline` is called)
+//! - `UtilityPipelines` (microbenchmark & `metal-set` GPU S5 RO filter kernel)
 
 use std::ffi::c_void;
 use std::fs;
@@ -26,7 +27,7 @@ use objc2_metal::{
 };
 
 use crate::model_abi::{cache_dir, sha256_hex};
-use crate::msl_trans::translate_model_to_msl;
+use crate::msl_trans::{TranslateOpts, TranslatedModel, translate_model_to_msl_opts};
 use crate::profiler::{Phase, SignpostGuard};
 
 /// Threadgroup statistics emitted by GPU expand kernels (`struct TgStats` in MSL).
@@ -60,7 +61,61 @@ pub struct ExpandParams {
     pub cand_cap: u64,
     pub table_cap: u64,
     pub filter_mode: u32,
-    pub _pad: u32,
+    pub cov_enabled: u32,
+    pub cov_words: u32,
+    pub cov_target_k: u32,
+    pub cov_sample_cap: u32,
+    pub rand_sample_cap: u32,
+    pub sample_mask: u64,
+    pub sample_seed: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct RandSampleRec {
+    pub state_idx: u64,
+    pub fp: u64,
+    pub mult: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct S3FuncParams {
+    pub count: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct S3ActionParams {
+    pub count: u64,
+    pub rec_cap: u64,
+    pub cov_words: u32,
+    pub record_cov: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct S3ActionRec {
+    pub state_idx: u32,
+    pub slot_k: u32,
+    pub iter_idx: u32,
+    pub raw_r: u32,
+    pub fp: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DigestParams {
+    pub count: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct DigestTg {
+    pub count: u64,
+    pub sum: u64,
+    pub xr: u64,
 }
 
 #[repr(C)]
@@ -130,7 +185,10 @@ impl MetalContext {
         Ok(SharedBuffer { buf, alloc_bytes })
     }
 
-    pub fn compile_library_source(&self, msl_src: &str) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>> {
+    pub fn compile_library_source(
+        &self,
+        msl_src: &str,
+    ) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>> {
         let src_ns = NSString::from_str(msl_src);
         let opts = MTLCompileOptions::new();
         opts.setLanguageVersion(MTLLanguageVersion::Version3_1);
@@ -139,7 +197,7 @@ impl MetalContext {
             .map_err(|e| eyre!("Metal shader compilation failed: {e}"))
     }
 
-    fn build_pipeline(
+    pub fn build_pipeline(
         &self,
         lib: &ProtocolObject<dyn MTLLibrary>,
         fn_name: &str,
@@ -171,7 +229,6 @@ impl MetalContext {
         archive_path: &PathBuf,
     ) -> Option<(Retained<ProtocolObject<dyn MTLBinaryArchive>>, bool)> {
         if self.validation_active {
-            // Never load/store cached binary archives when shader validation is active
             return None;
         }
         let desc = MTLBinaryArchiveDescriptor::new();
@@ -182,7 +239,6 @@ impl MetalContext {
             if let Ok(arch) = self.device.newBinaryArchiveWithDescriptor_error(&desc) {
                 return Some((arch, true));
             }
-            // Corrupt/stale archive: fall back to fresh archive
             desc.setUrl(None);
         }
         self.device
@@ -222,10 +278,16 @@ impl MetalContext {
         }
     }
 
-    /// Translate, compile, and create compute pipelines for a generated model.
-    /// Binary archive is keyed on the exact SHA-256 of the emitted MSL source + device name, so
-    /// any change to the model, translator, or `RO_FILTER_MSL` invalidates the cache automatically.
-    /// Returns `(ModelPipelines, shader_build_s)`.
+    pub fn shader_cache_dir_for_msl(&self, msl_hash: &str) -> Result<PathBuf> {
+        Ok(cache_dir()?.join("shaders").join(&msl_hash[..32]))
+    }
+
+    pub fn device_tag(&self) -> String {
+        sha256_hex(&[self.device_name.as_bytes(), b"\0msl31"])[..12].to_string()
+    }
+
+    /// Translate, compile, and create BFS + verification compute pipelines for a generated model.
+    /// Does NOT compile the unused `metal_expand_bench_kernel`.
     pub fn compile_model_pipelines(
         &self,
         model_src: &str,
@@ -234,66 +296,115 @@ impl MetalContext {
         let sg = SignpostGuard::begin(Phase::ShaderBuild, 0, model_src.len() as u64);
         let t0 = Instant::now();
 
-        let msl_src = translate_model_to_msl(model_src)?;
-        let key = sha256_hex(&[msl_src.as_bytes()]);
-        let dir = cache_dir()?.join("shaders").join(&key[..32]);
+        let translated = translate_model_to_msl_opts(
+            model_src,
+            TranslateOpts {
+                include_bench: false,
+                include_verify: true,
+            },
+        )?;
+        let msl_hash = sha256_hex(&[translated.msl.as_bytes()]);
+        let dir = self.shader_cache_dir_for_msl(&msl_hash)?;
         let msl_path = dir.join("model.metal");
         if !msl_path.is_file() {
             let _ = fs::create_dir_all(&dir);
             let tmp = dir.join(format!("model.{}.metal", std::process::id()));
-            if fs::write(&tmp, &msl_src).is_ok() {
+            if fs::write(&tmp, &translated.msl).is_ok() {
                 let _ = fs::rename(&tmp, &msl_path);
             }
         }
 
-        let dev_tag = sha256_hex(&[self.device_name.as_bytes(), b"\0msl31"]);
-        let archive_path = dir.join(format!("arch-{}.binarchive", &dev_tag[..12]));
+        let dev_tag = self.device_tag();
+        let archive_path = dir.join(format!("arch-{dev_tag}.binarchive"));
         let archive_state = self.open_or_create_archive(&archive_path);
-        let lib = self.compile_library_source(&msl_src)?;
+        let lib = self.compile_library_source(&translated.msl)?;
 
         let arch_ref = archive_state.as_ref().map(|(a, _)| a.as_ref());
         let fn_names = [
             "metal_fp_kernel",
-            "metal_expand_bench_kernel",
             "metal_expand_emit_kernel",
+            "metal_s3_check_funcs_kernel",
+            "metal_s3_check_actions_kernel",
+            "metal_level_digest_kernel",
         ];
 
-        // If archive was newly created, populate & serialize it so future runs skip GPU backend codegen
         if let Some((ref arch, false)) = archive_state {
             self.save_archive(arch.as_ref(), lib.as_ref(), &fn_names, &archive_path);
         }
 
         let fp_pipe = self.build_pipeline(lib.as_ref(), "metal_fp_kernel", arch_ref)?;
-        let expand_bench_pipe =
-            self.build_pipeline(lib.as_ref(), "metal_expand_bench_kernel", arch_ref)?;
         let expand_emit_pipe =
             self.build_pipeline(lib.as_ref(), "metal_expand_emit_kernel", arch_ref)?;
+        let s3_funcs_pipe =
+            self.build_pipeline(lib.as_ref(), "metal_s3_check_funcs_kernel", arch_ref)?;
+        let s3_actions_pipe =
+            self.build_pipeline(lib.as_ref(), "metal_s3_check_actions_kernel", arch_ref)?;
+        let level_digest_pipe =
+            self.build_pipeline(lib.as_ref(), "metal_level_digest_kernel", arch_ref)?;
 
         let build_s = t0.elapsed().as_secs_f64();
-        sg.finish(msl_src.len() as u64);
+        sg.finish(translated.msl.len() as u64);
 
         Ok((
             ModelPipelines {
                 fp_pipe,
-                expand_bench_pipe,
                 expand_emit_pipe,
+                s3_funcs_pipe,
+                s3_actions_pipe,
+                level_digest_pipe,
+                msl_hash,
+                translated,
             },
             build_s,
         ))
     }
 
+    /// Lightweight pipeline build for `metal-fp` (only builds `metal_fp_kernel` from the cached library).
+    pub fn compile_fp_pipeline(
+        &self,
+        model_src: &str,
+    ) -> Result<(Retained<ProtocolObject<dyn MTLComputePipelineState>>, f64)> {
+        let t0 = Instant::now();
+        let translated = translate_model_to_msl_opts(
+            model_src,
+            TranslateOpts {
+                include_bench: false,
+                include_verify: true,
+            },
+        )?;
+        let msl_hash = sha256_hex(&[translated.msl.as_bytes()]);
+        let dir = self.shader_cache_dir_for_msl(&msl_hash)?;
+        let dev_tag = self.device_tag();
+        let archive_path = dir.join(format!("arch-{dev_tag}.binarchive"));
+        let archive_state = self.open_or_create_archive(&archive_path);
+        let lib = self.compile_library_source(&translated.msl)?;
+        let arch_ref = archive_state.as_ref().map(|(a, _)| a.as_ref());
+        let fp_pipe = self.build_pipeline(lib.as_ref(), "metal_fp_kernel", arch_ref)?;
+        Ok((fp_pipe, t0.elapsed().as_secs_f64()))
+    }
+
+    /// Compile the raw expand+fp benchmark pipeline (used only by `metal-bench`).
+    pub fn compile_bench_pipeline(
+        &self,
+        model_src: &str,
+    ) -> Result<(Retained<ProtocolObject<dyn MTLComputePipelineState>>, f64)> {
+        let t0 = Instant::now();
+        let translated = translate_model_to_msl_opts(
+            model_src,
+            TranslateOpts {
+                include_bench: true,
+                include_verify: false,
+            },
+        )?;
+        let lib = self.compile_library_source(&translated.msl)?;
+        let pipe = self.build_pipeline(lib.as_ref(), "metal_expand_bench_kernel", None)?;
+        Ok((pipe, t0.elapsed().as_secs_f64()))
+    }
+
     /// Pre-translate and pre-compile shader binary archive for `metal-build`.
-    pub fn precompile_model_shader(&self, model_src: &str, model_hash: &str) -> Result<()> {
-        let msl_src = translate_model_to_msl(model_src)?;
-        let key = sha256_hex(&[msl_src.as_bytes()]);
-        let dir = cache_dir()?.join("shaders").join(&key[..32]);
-        let dev_tag = sha256_hex(&[self.device_name.as_bytes(), b"\0msl31"]);
-        let archive_path = dir.join(format!("arch-{}.binarchive", &dev_tag[..12]));
-        if archive_path.is_file() {
-            return Ok(());
-        }
-        let _ = self.compile_model_pipelines(model_src, model_hash)?;
-        Ok(())
+    pub fn precompile_model_shader(&self, model_src: &str, model_hash: &str) -> Result<ModelPipelines> {
+        let (pipes, _) = self.compile_model_pipelines(model_src, model_hash)?;
+        Ok(pipes)
     }
 
     pub fn compile_utility_pipelines(&self) -> Result<UtilityPipelines> {
@@ -301,7 +412,7 @@ impl MetalContext {
             "#include <metal_stdlib>\nusing namespace metal;\n{RO_FILTER_MSL}\n{UTILITY_MSL}"
         );
         let key = sha256_hex(&[
-            b"util-v2\0",
+            b"util-v3\0",
             self.device_name.as_bytes(),
             b"\0",
             msl_src.as_bytes(),
@@ -506,8 +617,12 @@ impl SharedBuffer {
 
 pub struct ModelPipelines {
     pub fp_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    pub expand_bench_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub expand_emit_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub s3_funcs_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub s3_actions_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub level_digest_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub msl_hash: String,
+    pub translated: TranslatedModel,
 }
 
 pub struct UtilityPipelines {
@@ -525,7 +640,11 @@ pub struct RandRwParams {
     pub seed: u32,
 }
 
-pub unsafe fn bind_bytes<T>(enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, val: &T, index: usize) {
+pub unsafe fn bind_bytes<T>(
+    enc: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    val: &T,
+    index: usize,
+) {
     let ptr = NonNull::new(val as *const T as *mut c_void).unwrap();
     unsafe { enc.setBytes_length_atIndex(ptr, size_of::<T>(), index) };
 }
@@ -541,6 +660,14 @@ pub unsafe fn bind_buffer(
 
 /// Single-source read-only visited-table probe shared by `metal_expand_emit_kernel`
 /// (`gen-metal-bfs`) and `util_set_ro_filter_kernel` (`metal-set`).
+///
+/// Direct transcription of `filter_proto::ro_table_contains_halves` (model-checked by `loom`
+/// in `tests/s5_loom.rs` over every interleaving of 32-bit half-writes and half-reads):
+/// - Every key stored in `visited_table` has BOTH 32-bit halves strictly nonzero.
+/// - Keys with a zero 32-bit half immediately return `false` (survive to exact CPU side set).
+/// - Both 32-bit halves are loaded with Metal's `atomic_load_explicit(..., memory_order_relaxed)`.
+/// - Any empty `(0, 0)` or torn `(lo, 0)` / `(0, hi)` read has at least one zero half, so it can
+///   NEVER match a nonzero-half query key and returns `false` (safe survivor to CPU 64-bit CAS).
 pub const RO_FILTER_MSL: &str = r#"
 constant uint32_t MAX_PROBE_RO = 65536u;
 
@@ -552,16 +679,18 @@ static inline uint64_t slot_of_u64(uint64_t fp, uint64_t cap) {
     return (mh << 32) | (lo >> 32);
 }
 
-/// Read-only probe against the shared visited hash table.
-/// Returns true ONLY if exact 64-bit key `fp` is observed in the table; returns false on empty slot
-/// or probe limit (any uncertainty survives to the exact CPU 64-bit CAS stage).
-static inline bool ro_table_contains(device const uint64_t* table, uint64_t cap, uint64_t fp) {
+static inline bool ro_table_contains(device const atomic_uint* table_u32, uint64_t cap, uint64_t fp) {
+    uint32_t fp_lo = uint32_t(fp);
+    uint32_t fp_hi = uint32_t(fp >> 32);
+    if (fp_lo == 0u || fp_hi == 0u) return false;
     uint64_t i = slot_of_u64(fp, cap);
     uint32_t probes = (cap < uint64_t(MAX_PROBE_RO)) ? uint32_t(cap) : MAX_PROBE_RO;
     for (uint32_t p = 0; p < probes; p++) {
-        uint64_t cur = table[i];
-        if (cur == fp) return true;
-        if (cur == 0ULL) return false;
+        uint64_t base = i << 1;
+        uint32_t cur_lo = atomic_load_explicit(&table_u32[base], memory_order_relaxed);
+        uint32_t cur_hi = atomic_load_explicit(&table_u32[base + 1ULL], memory_order_relaxed);
+        if (cur_lo == fp_lo && cur_hi == fp_hi) return true;
+        if (cur_lo == 0u || cur_hi == 0u) return false;
         i++;
         if (i == cap) i = 0ULL;
     }
@@ -629,7 +758,7 @@ struct SetFilterParams {
 kernel void util_set_ro_filter_kernel(
     device const uint64_t* keys [[buffer(0)]],
     device uint8_t* keep [[buffer(1)]],
-    device const uint64_t* visited_table [[buffer(2)]],
+    device const atomic_uint* visited_table [[buffer(2)]],
     constant SetFilterParams& p [[buffer(3)]],
     uint tid [[thread_position_in_grid]]
 ) {

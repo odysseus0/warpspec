@@ -302,8 +302,7 @@ pub fn run_gpu_raw_expand_bench(
     threads: usize,
 ) -> Result<Value> {
     let w = model.w();
-    let (pipes, shader_build_s) =
-        ctx.compile_model_pipelines(&model.source_text, &model.source_hash)?;
+    let (expand_bench_pipe, shader_build_s) = ctx.compile_bench_pipeline(&model.source_text)?;
 
     // Build a real frontier by running quick CPU BFS until width >= target_width (or widest found)
     let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
@@ -377,7 +376,7 @@ pub fn run_gpu_raw_expand_bench(
 
     // Warmup
     let _ = ctx.dispatch_threadgroups_sync(
-        pipes.expand_bench_pipe.as_ref(),
+        expand_bench_pipe.as_ref(),
         n_tgs,
         tg_size,
         |enc| unsafe {
@@ -395,7 +394,7 @@ pub fn run_gpu_raw_expand_bench(
     for _ in 0..5 {
         let t0 = Instant::now();
         let gs = ctx.dispatch_threadgroups_sync(
-            pipes.expand_bench_pipe.as_ref(),
+            expand_bench_pipe.as_ref(),
             n_tgs,
             tg_size,
             |enc| unsafe {

@@ -14,19 +14,13 @@ use clap::{Parser, Subcommand};
 use color_eyre::eyre::{Context, Result, bail};
 use serde_json::Value;
 
-mod bench;
-mod bfs;
-mod dedup;
-mod metal_rt;
-mod model_abi;
-mod msl_trans;
-mod profiler;
-mod trace;
+use warpspec_metal::{bench, bfs, dedup, metal_rt, model_abi, verify};
 
 use bfs::{BfsConfig, Stopped, Strategy};
 use dedup::parse_hex_u64;
 use metal_rt::{FpParams, MetalContext, bind_buffer, bind_bytes};
 use model_abi::{load_model, prebuild_models_parallel};
+use verify::{VerifyMode, ensure_s3_verified};
 
 #[derive(Parser)]
 #[command(name = "warpspec-metal", about = "Native Apple Silicon Metal model checker")]
@@ -87,6 +81,21 @@ enum Cmd {
         /// Candidate buffer entries per double-buffer slot
         #[arg(long, default_value_t = 2_097_152)]
         cand_cap: usize,
+        /// S6 full shadow mode: CPU re-expands every state in every GPU chunk and verifies equivalence
+        #[arg(long)]
+        shadow: bool,
+        /// Ablation: disable S4 runtime sampling (keeps always-on bookkeeping assertions; for R3 overhead measurement)
+        #[arg(long)]
+        no_runtime_check: bool,
+        /// Force re-running S3 build-time differential verification even when cached
+        #[arg(long)]
+        force_build_check: bool,
+        /// Print human-readable S3/S4 verification report to stderr
+        #[arg(long)]
+        verify_report: bool,
+        /// Save failing level snapshot (frontier + visited table) into DIR on verification mismatch
+        #[arg(long)]
+        save_failing_level: Option<PathBuf>,
     },
 
     /// Run the backend's deduplication set on batches of u64 keys
@@ -146,13 +155,45 @@ enum Cmd {
         #[arg(long, default_value_t = 16)]
         threads: usize,
     },
+
+    /// Run S3 build-time per-model differential verification (GPU vs CPU) unconditionally
+    MetalVerify {
+        /// Generated model name
+        #[arg(long)]
+        model: String,
+        /// Optional explicit path to generated model source
+        #[arg(long)]
+        model_file: Option<PathBuf>,
+    },
+
+    /// Replay a saved failing BFS level snapshot N times and assert deterministic GPU/CPU parity
+    MetalReplayLevel {
+        /// Generated model name
+        #[arg(long)]
+        model: String,
+        /// Optional explicit path to generated model source
+        #[arg(long)]
+        model_file: Option<PathBuf>,
+        /// Path to saved `.wslevel` snapshot
+        #[arg(long)]
+        level_file: PathBuf,
+        /// Number of replay iterations
+        #[arg(long, default_value_t = 20)]
+        iters: usize,
+        /// CPU worker threads
+        #[arg(long, default_value_t = 16)]
+        threads: usize,
+        /// Disable GPU read-only filter during replay
+        #[arg(long)]
+        no_ro_filter: bool,
+    },
 }
 
 fn run_metal_fp(model_name: &str, model_file: Option<&Path>, states_path: &Path) -> Result<()> {
     let ctx = MetalContext::new()?;
-    let model = load_model(model_name, model_file)?;
+    let model = load_model(model_name, model_file, false)?;
     let w = model.w();
-    let (pipes, _build_s) = ctx.compile_model_pipelines(&model.source_text, &model.source_hash)?;
+    let (fp_pipe, _build_s) = ctx.compile_fp_pipeline(&model.source_text)?;
 
     let file = File::open(states_path)
         .wrap_err_with(|| format!("opening states file {}", states_path.display()))?;
@@ -214,7 +255,7 @@ fn run_metal_fp(model_name: &str, model_file: Option<&Path>, states_path: &Path)
         count: n_states as u64,
     };
 
-    let _gpu_s = ctx.dispatch_1d_sync(pipes.fp_pipe.as_ref(), n_states, 256, |enc| unsafe {
+    let _gpu_s = ctx.dispatch_1d_sync(fp_pipe.as_ref(), n_states, 256, |enc| unsafe {
         bind_buffer(enc, &in_buf, 0, 0);
         bind_buffer(enc, &out_buf, 0, 1);
         bind_bytes(enc, &params, 2);
@@ -232,15 +273,20 @@ fn run_metal_build(check: &str, models: &[String], workers: usize) -> Result<()>
     if models.is_empty() {
         return Ok(());
     }
-    let built = prebuild_models_parallel(models, workers)?;
+    let include_trace = check == "verdicts";
+    let built = prebuild_models_parallel(models, workers, include_trace)?;
     // Pre-translate & cache Metal shaders for checks that exercise the GPU directly.
     // Skip `validation` (so MTL_SHADER_VALIDATION=1 compiles fresh instrumented shaders) and
     // `verdicts` / `corpus` / `holdout-corpus` (mostly tiny CPU-only models; any wide model
     // compiles lazily and caches its binary archive on first wide level).
     if matches!(check, "fingerprint" | "models" | "scale") {
         let ctx = MetalContext::new()?;
-        for (_name, _path, hash, src) in &built {
-            ctx.precompile_model_shader(src, hash)?;
+        for (name, _dylib_path, hash, src) in &built {
+            let pipes = ctx.precompile_model_shader(src, hash)?;
+            if matches!(check, "models" | "scale") {
+                let loaded = load_model(name, None, false)?;
+                let _ = ensure_s3_verified(&ctx, &loaded, &pipes, false)?;
+            }
         }
     }
     Ok(())
@@ -278,11 +324,44 @@ fn main() -> Result<()> {
         } => {
             let ctx = MetalContext::new()?;
             let out = if let Some(m) = model {
-                let loaded = load_model(&m, None)?;
+                let loaded = load_model(&m, None, false)?;
                 bench::run_gpu_raw_expand_bench(&ctx, &loaded, width, threads)?
             } else {
                 bench::run_microbench(&ctx, buf_gb)?
             };
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        Cmd::MetalVerify { model, model_file } => {
+            let ctx = MetalContext::new()?;
+            let loaded = load_model(&model, model_file.as_deref(), false)?;
+            let (pipes, shader_build_s) =
+                ctx.compile_model_pipelines(&loaded.source_text, &loaded.source_hash)?;
+            let rep = ensure_s3_verified(&ctx, &loaded, &pipes, true)?;
+            let mut v = serde_json::to_value(&rep)?;
+            v["shader_build_s"] = serde_json::json!(shader_build_s);
+            v["branches_total"] = serde_json::json!(pipes.translated.branches.len() * 2);
+            println!("{}", serde_json::to_string_pretty(&v)?);
+            Ok(())
+        }
+        Cmd::MetalReplayLevel {
+            model,
+            model_file,
+            level_file,
+            iters,
+            threads,
+            no_ro_filter,
+        } => {
+            let ctx = MetalContext::new()?;
+            let loaded = load_model(&model, model_file.as_deref(), false)?;
+            let out = bfs::replay_level_snapshot(
+                &ctx,
+                &loaded,
+                &level_file,
+                iters,
+                threads,
+                !no_ro_filter,
+            )?;
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
@@ -303,9 +382,21 @@ fn main() -> Result<()> {
             gpu_min_width,
             chunk_states,
             cand_cap,
+            shadow,
+            no_runtime_check,
+            force_build_check,
+            verify_report,
+            save_failing_level,
         } => {
             let ctx = MetalContext::new()?;
-            let loaded = load_model(&model, model_file.as_deref())?;
+            let loaded = load_model(&model, model_file.as_deref(), inline)?;
+            let verify_mode = if shadow {
+                VerifyMode::Shadow
+            } else if no_runtime_check {
+                VerifyMode::Off
+            } else {
+                VerifyMode::Default
+            };
             let cfg = BfsConfig {
                 strategy,
                 threads,
@@ -319,6 +410,10 @@ fn main() -> Result<()> {
                 gpu_min_width,
                 chunk_states,
                 cand_cap,
+                verify_mode,
+                force_build_check,
+                verify_report,
+                save_failing_level,
             };
             let out = match bfs::run_bfs(&ctx, &loaded, &cfg) {
                 Ok(v) => v,
