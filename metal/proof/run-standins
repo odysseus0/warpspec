@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""Rebuild each of the seven broken Phase 0 stand-ins from its committed patch under
+metal/proof/ and run it through metal/accept/run inner, proving each named check goes red.
+
+The script works in a detached git worktree under _scratch/proof-standins/wt (gitignored)
+so the main checkout stays completely clean and matches tag accept-v1 throughout.
+
+Usage:
+    metal/proof/run-standins [--ref REF] [1..7 ...]
+"""
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import os
+import pathlib
+import re
+import shlex
+import shutil
+import subprocess
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
+PROOF_DIR = ROOT / "metal/proof"
+ACCEPT_RUN = ROOT / "metal/accept/run"
+SCRATCH_DIR = ROOT / "_scratch/proof-standins"
+WORKTREE_DIR = SCRATCH_DIR / "wt"
+TARGET_DIR = SCRATCH_DIR / "target"
+
+STANDINS = [
+    {
+        "id": 1,
+        "patch": "01-totals-off-by-one.patch",
+        "title": "Totals off by one",
+        "expected_label": "models",
+        "required_checks": ("models",),
+        "match_any": False,
+        "diag_re": re.compile(r"FAIL models \([^)]+\): totals mismatch"),
+    },
+    {
+        "id": 2,
+        "patch": "02-different-verdict.patch",
+        "title": "Different verdict",
+        "expected_label": "verdicts",
+        "required_checks": ("verdicts",),
+        "match_any": False,
+        "diag_re": re.compile(r"FAIL verdicts \([^)]+\): verdict mismatch"),
+    },
+    {
+        "id": 3,
+        "patch": "03-state-replaced-same-level.patch",
+        "title": "One state replaced by another of its level, every count unchanged",
+        "expected_label": "models (by digest)",
+        "required_checks": ("models",),
+        "match_any": False,
+        "diag_re": re.compile(r"FAIL models \([^)]+\): digest mismatch"),
+    },
+    {
+        "id": 4,
+        "patch": "04-keys-low32-compare.patch",
+        "title": "Keys compared on low 32 bits",
+        "expected_label": "set",
+        "required_checks": ("set",),
+        "match_any": False,
+        "diag_re": re.compile(r"FAIL set \([^)]+\):"),
+    },
+    {
+        "id": 5,
+        "patch": "05-non-atomic-insert.patch",
+        "title": "Non-atomic insert",
+        "expected_label": "set or models",
+        "required_checks": ("set", "models"),
+        "match_any": True,
+        "diag_re": re.compile(r"FAIL (?:set|models) \([^)]+\):"),
+    },
+    {
+        "id": 6,
+        "patch": "06-fingerprint-shift-changed.patch",
+        "title": "Fingerprint with one shift changed",
+        "expected_label": "fingerprint",
+        "required_checks": ("fingerprint",),
+        "match_any": False,
+        "diag_re": re.compile(r"FAIL fingerprint \([^)]+\): mismatch"),
+    },
+    {
+        "id": 7,
+        "patch": "07-too-small-capacity-drops-states.patch",
+        "title": "Too-small capacity drops states and succeeds",
+        "expected_label": "errors",
+        "required_checks": ("errors",),
+        "match_any": False,
+        "diag_re": re.compile(r"FAIL errors \([^)]+\): succeeded with exit 0"),
+    },
+]
+
+FAIL_CHECK_RE = re.compile(r"^FAIL (set|fingerprint|models|verdicts|errors)\b")
+PASS_BUILD_RE = re.compile(r"^PASS build: .*build=([0-9.]+)s")
+SUMMARY_RE = re.compile(
+    r"^ACCEPT INNER: (GREEN|RED) \((\d+/\d+) checks, build=([0-9.]+)s \[([0-9.]+)%\], run=([0-9.]+)s, wall=([0-9.]+)s\)"
+)
+
+
+def make_env() -> dict:
+    env = dict(os.environ)
+    cargo_bin = str(pathlib.Path.home() / ".cargo/bin")
+    path = env.get("PATH", "")
+    if cargo_bin not in path.split(os.pathsep) and pathlib.Path(cargo_bin).is_dir():
+        env["PATH"] = f"{cargo_bin}{os.pathsep}{path}" if path else cargo_bin
+    return env
+
+
+def detect_cargo_prefix(env: dict):
+    p = subprocess.run(["cargo", "+1.97.1", "--version"], capture_output=True, text=True, env=env)
+    if p.returncode == 0:
+        return ["cargo", "+1.97.1"]
+    return ["cargo"]
+
+
+def cleanup_worktree():
+    if WORKTREE_DIR.exists():
+        subprocess.run(
+            ["git", "-C", str(ROOT), "worktree", "remove", "--force", str(WORKTREE_DIR)],
+            capture_output=True,
+            text=True,
+        )
+        if WORKTREE_DIR.exists():
+            shutil.rmtree(WORKTREE_DIR, ignore_errors=True)
+    subprocess.run(["git", "-C", str(ROOT), "worktree", "prune"], capture_output=True, text=True)
+
+
+def setup_worktree(git_ref: str):
+    cleanup_worktree()
+    SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
+    p = subprocess.run(
+        ["git", "-C", str(ROOT), "worktree", "add", "--detach", str(WORKTREE_DIR), git_ref],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode != 0:
+        raise RuntimeError(f"git worktree add failed for ref {git_ref!r}: {p.stderr.strip()}")
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    git_ref = "accept-v1"
+    selected_ids = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--ref" and i + 1 < len(args):
+            git_ref = args[i + 1]
+            i += 2
+        elif args[i] in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        else:
+            try:
+                selected_ids.append(int(args[i]))
+            except ValueError:
+                print(f"Unknown argument: {args[i]!r}", file=sys.stderr)
+                return 2
+            i += 1
+
+    chosen = [s for s in STANDINS if not selected_ids or s["id"] in selected_ids]
+    if not chosen:
+        print("No stand-ins selected.", file=sys.stderr)
+        return 2
+
+    env = make_env()
+    cargo_prefix = detect_cargo_prefix(env)
+    standin_bin = TARGET_DIR / "release/tla-gpu-host"
+
+    print(
+        f"Rebuilding and running {len(chosen)} broken stand-in(s) from ref {git_ref!r} "
+        f"using {' '.join(cargo_prefix)}...",
+        flush=True,
+    )
+
+    rows = []
+    all_verified = True
+    t_total = time.monotonic()
+    setup_worktree(git_ref)
+    try:
+        for spec in chosen:
+            patch_path = PROOF_DIR / spec["patch"]
+            if not patch_path.is_file():
+                print(f"ERROR: missing patch {patch_path}", file=sys.stderr)
+                return 2
+
+            print(f"\n=== Stand-in #{spec['id']}: {spec['title']} ({spec['patch']}) ===", flush=True)
+
+            # Reset detached worktree and apply the stand-in patch cleanly
+            for cmd in (
+                ["git", "-C", str(WORKTREE_DIR), "checkout", "--", "."],
+                ["git", "-C", str(WORKTREE_DIR), "clean", "-fd"],
+                ["git", "-C", str(WORKTREE_DIR), "apply", str(patch_path)],
+            ):
+                p = subprocess.run(cmd, capture_output=True, text=True)
+                if p.returncode != 0:
+                    print(f"ERROR running {cmd}: {p.stderr.strip()}", file=sys.stderr)
+                    return 2
+
+            build_cmd = " ".join(
+                [
+                    "CARGO_PROFILE_RELEASE_DEBUG=0",
+                    "RUST_MIN_STACK=268435456",
+                    f"CARGO_TARGET_DIR={shlex.quote(str(TARGET_DIR))}",
+                    f"TLA_SWEEP_MODELS={shlex.quote(str(WORKTREE_DIR / 'metal/refs/models-inner.rs'))}",
+                    *[shlex.quote(x) for x in cargo_prefix],
+                    "build",
+                    "--release",
+                    "--manifest-path",
+                    shlex.quote(str(WORKTREE_DIR / "host/Cargo.toml")),
+                    "--features",
+                    "sweep",
+                ]
+            )
+
+            p_run = subprocess.run(
+                [str(ACCEPT_RUN), "inner", str(standin_bin), "--build-cmd", build_cmd],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            out = p_run.stdout
+            if p_run.stderr.strip():
+                out = out + "\n[stderr]\n" + p_run.stderr
+            for line in out.splitlines():
+                print(f"  {line}", flush=True)
+
+            lines = p_run.stdout.splitlines()
+            built_ok = any(PASS_BUILD_RE.match(l) for l in lines)
+            failed_checks = []
+            diag_lines = []
+            for l in lines:
+                m_f = FAIL_CHECK_RE.match(l)
+                if m_f:
+                    failed_checks.append(m_f.group(1))
+                    diag_lines.append(l)
+
+            m_sum = None
+            for l in reversed(lines):
+                m_sum = SUMMARY_RE.match(l)
+                if m_sum:
+                    break
+
+            build_s = float(m_sum.group(3)) if m_sum else 0.0
+            run_s = float(m_sum.group(5)) if m_sum else 0.0
+            checks_score = m_sum.group(2) if m_sum else "?"
+
+            req = spec["required_checks"]
+            if spec["match_any"]:
+                checks_ok = any(c in failed_checks for c in req)
+            else:
+                checks_ok = all(c in failed_checks for c in req)
+            diag_ok = any(spec["diag_re"].search(l) for l in diag_lines)
+            verified = built_ok and (p_run.returncode == 1) and checks_ok and diag_ok
+
+            if verified:
+                print(
+                    f"VERIFIED RED #{spec['id']}: {', '.join(failed_checks)} went red "
+                    f"(exit={p_run.returncode}, {checks_score} passed, build={build_s:.2f}s, run={run_s:.2f}s)",
+                    flush=True,
+                )
+            else:
+                all_verified = False
+                print(
+                    f"UNEXPECTED #{spec['id']}: exit={p_run.returncode} built_ok={built_ok} "
+                    f"failed_checks={failed_checks} expected={spec['expected_label']!r} diag_ok={diag_ok}",
+                    flush=True,
+                )
+
+            rows.append(
+                (
+                    spec["id"],
+                    spec["patch"],
+                    spec["expected_label"],
+                    ", ".join(failed_checks) or "(none)",
+                    checks_score,
+                    p_run.returncode,
+                    build_s,
+                    run_s,
+                    "RED-OK" if verified else "MISMATCH",
+                    diag_lines[0] if diag_lines else "",
+                )
+            )
+    finally:
+        cleanup_worktree()
+
+    total_wall = time.monotonic() - t_total
+    print("\n=== Stand-in Proof Summary ===", flush=True)
+    print(f"{'#':>2}  {'Patch':<42} {'Expected':<19} {'Actual red':<14} {'Pass':<5} {'Exit':>4} {'Build':>7} {'Run':>6}  Status")
+    for r in rows:
+        sid, patch, exp, act, score, rc, bs, rs, st, _ = r
+        print(f"{sid:>2}  {patch:<42} {exp:<19} {act:<14} {score:<5} {rc:>4} {bs:>6.2f}s {rs:>5.2f}s  {st}")
+    print(
+        f"\nPROOF STAND-INS: {'ALL VERIFIED RED' if all_verified else 'FAILED'} "
+        f"({sum(r[8] == 'RED-OK' for r in rows)}/{len(rows)}, wall={total_wall:.2f}s)",
+        flush=True,
+    )
+    return 0 if all_verified else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

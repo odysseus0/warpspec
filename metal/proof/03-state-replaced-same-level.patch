@@ -1,0 +1,23 @@
+--- a/host/src/metal.rs
++++ b/host/src/metal.rs
+@@ -214,7 +214,19 @@ pub fn bfs<P: Spec>(
+         }
+ 
+         if digests {
+-            let d = crate::accept_digest::digest_segments(tot.depth, &cur, workers, P::fingerprint);
++            let d = if tot.depth == 1 {
++                let mut flat: Vec<P::St> = cur.iter().flat_map(|v| v.iter().copied()).collect();
++                if flat.len() >= 2 {
++                    let fp0 = P::fingerprint(&flat[0]);
++                    if let Some(&other) = flat[1..].iter().find(|s| P::fingerprint(s) != fp0) {
++                        flat[0] = other;
++                    }
++                }
++                let segs = [flat];
++                crate::accept_digest::digest_segments(tot.depth, &segs, workers, P::fingerprint)
++            } else {
++                crate::accept_digest::digest_segments(tot.depth, &cur, workers, P::fingerprint)
++            };
+             per_level.push(d.as_array());
+         }
+ 

@@ -1,0 +1,27 @@
+--- a/host/src/metal.rs
++++ b/host/src/metal.rs
+@@ -32,13 +32,13 @@ fn table_insert(table: &FpTable, fp: u64) -> u32 {
+     for _ in 0..probes {
+         let slot = &table.0[i as usize];
+         let cur = slot.load(Ordering::Relaxed);
+-        if cur == fp {
++        if cur != 0 && (cur as u32) == (fp as u32) {
+             return 0;
+         }
+         if cur == 0 {
+             match slot.compare_exchange(0, fp, Ordering::Relaxed, Ordering::Relaxed) {
+                 Ok(_) => return 1,
+-                Err(actual) if actual == fp => return 0,
++                Err(actual) if actual != 0 && (actual as u32) == (fp as u32) => return 0,
+                 Err(_) => {}
+             }
+         }
+@@ -61,7 +61,7 @@ fn table_contains(table: &FpTable, fp: u64) -> bool {
+     let mut i = slot_of_u128(fp, cap);
+     for _ in 0..probes {
+         let cur = table.0[i as usize].load(Ordering::Relaxed);
+-        if cur == fp {
++        if cur != 0 && (cur as u32) == (fp as u32) {
+             return true;
+         }
+         if cur == 0 {

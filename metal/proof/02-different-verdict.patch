@@ -1,0 +1,29 @@
+--- a/host/src/metal.rs
++++ b/host/src/metal.rs
+@@ -15,7 +15,7 @@ use std::time::Instant;
+ use color_eyre::eyre::{Context, Result, bail};
+ use serde_json::{Value, json};
+ 
+-use crate::generated::{FpTable, GenSink, Spec, check, first_failure, summary};
++use crate::generated::{FpTable, GenSink, Spec, check, summary};
+ use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_TABLE_FULL, MAX_PROBE, Totals, buf_len};
+ 
+ #[inline(always)]
+@@ -140,7 +140,7 @@ impl<P: Spec> GenSink<P::St> for MetalCpuSink<'_, P> {
+                 let c = P::invariants_hold(s);
+                 if c != 0 {
+                     self.err |= ERR_INVARIANT;
+-                    self.inv = first_failure(self.inv, c);
++                    self.inv = self.inv.max(c);
+                 }
+                 if self.reserve_frontier_slot() {
+                     self.next.push(*s);
+@@ -262,7 +262,7 @@ pub fn bfs<P: Spec>(
+         if level_added > frontier {
+             err |= ERR_FRONTIER_FULL;
+         }
+-        let inv = sinks.iter().fold(0u32, |a, s| first_failure(a, s.inv));
++        let inv = sinks.iter().fold(0u32, |a, s| a.max(s.inv));
+         check::<P>(err, inv)?;
+ 
+         for s in sinks {

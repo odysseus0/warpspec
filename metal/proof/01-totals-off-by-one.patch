@@ -1,0 +1,10 @@
+--- a/host/src/metal.rs
++++ b/host/src/metal.rs
+@@ -276,6 +276,7 @@ pub fn bfs<P: Spec>(
+     }
+ 
+     let secs = start.elapsed().as_secs_f64();
++    tot.distinct += 1;
+     Ok(summary::<P>(
+         "metal",
+         &tot,

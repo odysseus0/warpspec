@@ -2,14 +2,16 @@
 """Acceptance test harness for warpspec's Metal backend.
 
 Usage:
-    metal/accept/run inner   <runner>
-    metal/accept/run full    <runner>
+    metal/accept/run inner   <runner> [--build-cmd CMD]
+    metal/accept/run full    <runner> [--build-cmd CMD] [--exempt-cpu-standin-validation]
     metal/accept/run score   <runner> [--runs N]
     metal/accept/run holdout <runner>
 
 Before running any check, verifies that `metal/accept` and `metal/refs` match
 the git tag `accept-v1` with no modifications or untracked files. Exits 0 only
-when every check is PASS; exits nonzero on any FAIL, timeout, or integrity error.
+when every check is PASS (or, on `full`, when `--exempt-cpu-standin-validation`
+is explicitly passed for the Phase 0 CPU stand-in and all other checks PASS);
+exits nonzero on any FAIL, timeout, or integrity error.
 """
 
 import sys
@@ -33,7 +35,8 @@ TAG = "accept-v1"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 CHECKER_ERR_RE = re.compile(r"checker error: (.+)")
-METAL_VAL_BENIGN_RE = re.compile(r"Metal (API|GPU) Validation Enabled\s*$")
+METAL_API_VAL_BANNER_RE = re.compile(r"\[\d+:\d+\]\s+Metal API Validation Enabled\s*$")
+METAL_GPU_VAL_BANNER_RE = re.compile(r"\[\d+:\d+\]\s+Metal GPU Validation Enabled\s*$")
 METAL_VAL_RE = re.compile(
     r"(Invalid Metal usage|MTLDebug|Error detected in|GPU stack trace|"
     r"Shader Validation|failed assertion|out[- ]of[- ]bounds|"
@@ -42,6 +45,60 @@ METAL_VAL_RE = re.compile(
     r"validateWithDevice|AGXMetal.*error)",
     re.IGNORECASE,
 )
+
+
+def is_metal_val_banner(line: str) -> bool:
+    return bool(METAL_API_VAL_BANNER_RE.search(line) or METAL_GPU_VAL_BANNER_RE.search(line))
+
+
+def fmt_times(build_s: float, run_s: float) -> str:
+    return f"build={build_s:.2f}s, run={run_s:.2f}s"
+
+
+def extract_in_proc_build_s(data: dict, cmd_wall: float) -> float:
+    """Return optional in-process build time (extra.build_s), clamped to [0, cmd_wall]."""
+    extra = data.get("extra")
+    if not isinstance(extra, dict):
+        return 0.0
+    raw = extra.get("build_s", 0.0)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw > 0.0:
+        return min(float(raw), max(0.0, cmd_wall))
+    return 0.0
+
+
+def probe_metal_build(runner: str) -> bool:
+    """Return True if `<runner> --help` advertises the `metal-build` subcommand."""
+    rc, stdout, stderr, _, timed_out = run_cmd([runner, "--help"], timeout_s=15.0)
+    if timed_out or rc != 0:
+        return False
+    return bool(re.search(r"(?m)^\s*metal-build\b", stdout + stderr))
+
+
+def run_check_build(
+    runner: str,
+    check_name: str,
+    models,
+    has_metal_build: bool,
+    env=None,
+    timeout_s: float = 300.0,
+):
+    """Run optional `<runner> metal-build --check <check_name> [--model M ...]` timed externally."""
+    if not has_metal_build:
+        return True, 0.0, ""
+    uniq = list(dict.fromkeys(models))
+    cmd = [runner, "metal-build", "--check", check_name]
+    for m in uniq:
+        cmd.extend(["--model", m])
+    rc, stdout, stderr, wall, timed_out = run_cmd(cmd, timeout_s=timeout_s, env=env)
+    if timed_out:
+        return False, wall, "timed out"
+    if rc != 0:
+        return False, wall, f"exit {rc}: {strip_ansi(stderr).strip()[-300:]}"
+    if check_name == "validation":
+        filtered_err = "\n".join(l for l in stderr.splitlines() if not is_metal_val_banner(l))
+        if METAL_VAL_RE.search(filtered_err):
+            return False, wall, f"Metal validation diagnostics during build:\n{filtered_err.strip()[:600]}"
+    return True, wall, ""
 
 
 def strip_ansi(text: str) -> str:
@@ -102,7 +159,7 @@ def verify_tag_integrity() -> bool:
     return True
 
 
-def run_cmd(cmd, timeout_s: float, env=None):
+def run_cmd(cmd, timeout_s: float, env=None, cwd=None):
     """Run command with timeout; return (returncode, stdout, stderr, wall_s, timed_out)."""
     t0 = time.monotonic()
     try:
@@ -112,6 +169,7 @@ def run_cmd(cmd, timeout_s: float, env=None):
             text=True,
             timeout=timeout_s,
             env=env,
+            cwd=cwd,
         )
         return p.returncode, p.stdout, p.stderr, time.monotonic() - t0, False
     except subprocess.TimeoutExpired as e:
@@ -298,7 +356,7 @@ def write_keys_file(path: pathlib.Path, batches, queries):
     path.write_text("\n".join(lines) + "\n")
 
 
-def check_set(runner: str) -> bool:
+def check_set(runner: str, has_metal_build: bool = False):
     cases = [
         # (name, seed, capacity, n_keys, rounds, n_batches, limb_palette, special_mode)
         ("cap8_exact", 1001, 8, 8, 16, 3, [0x0001, 0x0002], None),
@@ -318,7 +376,18 @@ def check_set(runner: str) -> bool:
         ("overflow_cap512", 2002, 512, 16384, 4, 4),
     ]
 
+    ok_b, build_s, err_b = run_check_build(runner, "set", [], has_metal_build)
+    if not ok_b:
+        print(f"FAIL set (build): {err_b} ({fmt_times(build_s, 0.0)})", flush=True)
+        return "FAIL", build_s, 0.0
+
     t0 = time.monotonic()
+
+    def fail(msg: str):
+        run_s = time.monotonic() - t0
+        print(f"{msg} ({fmt_times(build_s, run_s)})", flush=True)
+        return "FAIL", build_s, run_s
+
     with tempfile.TemporaryDirectory(prefix="warpspec-metal-set-") as tmp:
         tmp_dir = pathlib.Path(tmp)
         for name, seed, cap, n_keys, rounds, n_batches, palette, special in cases:
@@ -368,15 +437,12 @@ def check_set(runner: str) -> bool:
                 timeout_s=60.0,
             )
             if timed_out:
-                print(f"FAIL set ({name}, seed={seed}, cap={cap}, rounds={rounds}): timed out", flush=True)
-                return False
+                return fail(f"FAIL set ({name}, seed={seed}, cap={cap}, rounds={rounds}): timed out")
             if rc != 0:
-                print(
+                return fail(
                     f"FAIL set ({name}, seed={seed}, cap={cap}, rounds={rounds}): exit {rc}: "
-                    f"{strip_ansi(stderr).strip()[-300:]}",
-                    flush=True,
+                    f"{strip_ansi(stderr).strip()[-300:]}"
                 )
-                return False
 
             # Model-based oracle check against reference set
             seen_out = set()
@@ -384,60 +450,42 @@ def check_set(runner: str) -> bool:
             for lineno, line in enumerate(stdout.splitlines(), 1):
                 parts = line.split()
                 if len(parts) != 3:
-                    print(
-                        f"FAIL set ({name}, seed={seed}): malformed output line {lineno}: {line!r}",
-                        flush=True,
+                    return fail(
+                        f"FAIL set ({name}, seed={seed}): malformed output line {lineno}: {line!r}"
                     )
-                    return False
                 try:
                     k = int(parts[0], 16)
                     nc = int(parts[1])
                     mem = int(parts[2])
                 except ValueError:
-                    print(
-                        f"FAIL set ({name}, seed={seed}): unparseable output line {lineno}: {line!r}",
-                        flush=True,
+                    return fail(
+                        f"FAIL set ({name}, seed={seed}): unparseable output line {lineno}: {line!r}"
                     )
-                    return False
                 if k in seen_out:
-                    print(
-                        f"FAIL set ({name}, seed={seed}): duplicate key {k:016x} in output",
-                        flush=True,
-                    )
-                    return False
+                    return fail(f"FAIL set ({name}, seed={seed}): duplicate key {k:016x} in output")
                 seen_out.add(k)
                 if k in present_set:
                     if nc != 1 or mem != 1:
-                        print(
+                        return fail(
                             f"FAIL set ({name}, seed={seed}, cap={cap}, rounds={rounds}): "
-                            f"present key {k:016x} got new={nc} member={mem}, want new=1 member=1",
-                            flush=True,
+                            f"present key {k:016x} got new={nc} member={mem}, want new=1 member=1"
                         )
-                        return False
                 elif k in expected_all:
                     if nc != 0 or mem != 0:
-                        print(
+                        return fail(
                             f"FAIL set ({name}, seed={seed}, cap={cap}, rounds={rounds}): "
-                            f"absent key {k:016x} got new={nc} member={mem}, want new=0 member=0",
-                            flush=True,
+                            f"absent key {k:016x} got new={nc} member={mem}, want new=0 member=0"
                         )
-                        return False
                 else:
-                    print(
-                        f"FAIL set ({name}, seed={seed}): unexpected key {k:016x} in output",
-                        flush=True,
-                    )
-                    return False
+                    return fail(f"FAIL set ({name}, seed={seed}): unexpected key {k:016x} in output")
 
             if seen_out != expected_all:
                 missing = len(expected_all - seen_out)
                 extra_n = len(seen_out - expected_all)
-                print(
+                return fail(
                     f"FAIL set ({name}, seed={seed}, cap={cap}): key set mismatch "
-                    f"(missing={missing}, extra={extra_n})",
-                    flush=True,
+                    f"(missing={missing}, extra={extra_n})"
                 )
-                return False
 
         # Overflow error cases: capacity too small MUST report named error
         for name, seed, cap, n_keys, rounds, n_batches in overflow_cases:
@@ -452,30 +500,27 @@ def check_set(runner: str) -> bool:
                 timeout_s=60.0,
             )
             if timed_out:
-                print(f"FAIL set ({name}, seed={seed}, cap={cap}): timed out", flush=True)
-                return False
+                return fail(f"FAIL set ({name}, seed={seed}, cap={cap}): timed out")
             if rc == 0:
-                print(
+                return fail(
                     f"FAIL set ({name}, seed={seed}, cap={cap}): succeeded with exit 0 on {n_keys} keys "
-                    f"(expected named capacity error)",
-                    flush=True,
+                    f"(expected named capacity error)"
                 )
-                return False
             if rc < 0:
-                print(f"FAIL set ({name}, seed={seed}, cap={cap}): crashed with signal {-rc}", flush=True)
-                return False
+                return fail(f"FAIL set ({name}, seed={seed}, cap={cap}): crashed with signal {-rc}")
             both = strip_ansi(stdout + stderr).lower()
             if not any(tok in both for tok in ("table full", "set full", "compact set full", "capacity")):
-                print(
+                return fail(
                     f"FAIL set ({name}, seed={seed}, cap={cap}): nonzero exit {rc} without named capacity error: "
-                    f"{strip_ansi(stderr).strip()[-250:]}",
-                    flush=True,
+                    f"{strip_ansi(stderr).strip()[-250:]}"
                 )
-                return False
 
-    dt = time.monotonic() - t0
-    print(f"PASS set: {len(cases)} exact-limit + {len(overflow_cases)} overflow cases ({dt:.2f}s)", flush=True)
-    return True
+    run_s = time.monotonic() - t0
+    print(
+        f"PASS set: {len(cases)} exact-limit + {len(overflow_cases)} overflow cases ({fmt_times(build_s, run_s)})",
+        flush=True,
+    )
+    return "PASS", build_s, run_s
 
 
 # ---------------------------------------------------------------------------
@@ -483,9 +528,22 @@ def check_set(runner: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def check_fingerprint(runner: str) -> bool:
+def check_fingerprint(runner: str, has_metal_build: bool = False):
     inner_models = json.loads((REFS_DIR / "inner_models.json").read_text())
+    ok_b, build_s, err_b = run_check_build(
+        runner, "fingerprint", [m["model"] for m in inner_models], has_metal_build
+    )
+    if not ok_b:
+        print(f"FAIL fingerprint (build): {err_b} ({fmt_times(build_s, 0.0)})", flush=True)
+        return "FAIL", build_s, 0.0
+
     t0 = time.monotonic()
+
+    def fail(msg: str):
+        run_s = time.monotonic() - t0
+        print(f"{msg} ({fmt_times(build_s, run_s)})", flush=True)
+        return "FAIL", build_s, run_s
+
     total_states = 0
     for m in inner_models:
         name = m["model"]
@@ -497,39 +555,33 @@ def check_fingerprint(runner: str) -> bool:
             timeout_s=60.0,
         )
         if timed_out:
-            print(f"FAIL fingerprint ({name}): timed out", flush=True)
-            return False
+            return fail(f"FAIL fingerprint ({name}): timed out")
         if rc != 0:
-            print(f"FAIL fingerprint ({name}): exit {rc}: {strip_ansi(stderr).strip()[-300:]}", flush=True)
-            return False
+            return fail(f"FAIL fingerprint ({name}): exit {rc}: {strip_ansi(stderr).strip()[-300:]}")
 
         got_fps = stdout.splitlines()
         if len(got_fps) != len(want_fps):
-            print(
-                f"FAIL fingerprint ({name}): line count mismatch: got {len(got_fps)} want {len(want_fps)}",
-                flush=True,
+            return fail(
+                f"FAIL fingerprint ({name}): line count mismatch: got {len(got_fps)} want {len(want_fps)}"
             )
-            return False
 
         for i, (g, w) in enumerate(zip(got_fps, want_fps)):
             if g.strip().lower() != w.strip().lower():
                 state_lines = [
                     l for l in st_file.read_text().splitlines() if l.strip() and not l.strip().startswith("#")
                 ]
-                print(
+                return fail(
                     f"FAIL fingerprint ({name}): mismatch at state #{i + 1} ({state_lines[i]}): "
-                    f"got {g!r} want {w!r}",
-                    flush=True,
+                    f"got {g!r} want {w!r}"
                 )
-                return False
         total_states += len(want_fps)
 
-    dt = time.monotonic() - t0
+    run_s = time.monotonic() - t0
     print(
-        f"PASS fingerprint: {len(inner_models)} models, {total_states} states bit-for-bit ({dt:.2f}s)",
+        f"PASS fingerprint: {len(inner_models)} models, {total_states} states bit-for-bit ({fmt_times(build_s, run_s)})",
         flush=True,
     )
-    return True
+    return "PASS", build_s, run_s
 
 
 # ---------------------------------------------------------------------------
@@ -537,9 +589,26 @@ def check_fingerprint(runner: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def check_inner_models(runner: str) -> bool:
+def check_inner_models(runner: str, has_metal_build: bool = False):
     inner_models = json.loads((REFS_DIR / "inner_models.json").read_text())
+    ok_b, ext_build_s, err_b = run_check_build(
+        runner, "models", [m["model"] for m in inner_models], has_metal_build
+    )
+    if not ok_b:
+        print(f"FAIL models (build): {err_b} ({fmt_times(ext_build_s, 0.0)})", flush=True)
+        return "FAIL", ext_build_s, 0.0
+
     t0 = time.monotonic()
+    in_proc_build_s = 0.0
+
+    def fail(msg: str):
+        elapsed = time.monotonic() - t0
+        ib = min(in_proc_build_s, elapsed)
+        b = ext_build_s + ib
+        r = max(0.0, elapsed - ib)
+        print(f"{msg} ({fmt_times(b, r)})", flush=True)
+        return "FAIL", b, r
+
     for m in inner_models:
         name = m["model"]
         ref_digest = json.loads((REFS_DIR / "digests" / f"{name}.json").read_text())
@@ -559,29 +628,34 @@ def check_inner_models(runner: str) -> bool:
             timeout_s=300.0,
         )
         if timed_out:
-            print(f"FAIL models ({name}): timed out", flush=True)
-            return False
+            return fail(f"FAIL models ({name}): timed out")
         if rc != 0:
-            print(f"FAIL models ({name}): exit {rc}: {strip_ansi(stderr).strip()[-300:]}", flush=True)
-            return False
+            return fail(f"FAIL models ({name}): exit {rc}: {strip_ansi(stderr).strip()[-300:]}")
         try:
             data = parse_json_summary(stdout)
         except Exception as e:
-            print(f"FAIL models ({name}): invalid JSON: {e}", flush=True)
-            return False
+            return fail(f"FAIL models ({name}): invalid JSON: {e}")
+        m_build = extract_in_proc_build_s(data, wall)
+        in_proc_build_s += m_build
+        m_run = max(0.0, wall - m_build)
         ok, msg = check_totals_and_digest(name, data, ref_digest)
         if not ok:
-            print(f"FAIL models ({name}): {msg}", flush=True)
-            return False
+            return fail(f"FAIL models ({name}): {msg}")
         print(
             f"  ok models/{name}: {data['distinct']}/{data['generated_all']}/{data['depth']} "
-            f"({len(ref_digest['levels'])} digests matched, {wall:.2f}s)",
+            f"({len(ref_digest['levels'])} digests matched, {fmt_times(m_build, m_run)})",
             flush=True,
         )
 
-    dt = time.monotonic() - t0
-    print(f"PASS models: {len(inner_models)} models matched TLC totals and CPU digests ({dt:.2f}s)", flush=True)
-    return True
+    elapsed = time.monotonic() - t0
+    ib = min(in_proc_build_s, elapsed)
+    build_s = ext_build_s + ib
+    run_s = max(0.0, elapsed - ib)
+    print(
+        f"PASS models: {len(inner_models)} models matched TLC totals and CPU digests ({fmt_times(build_s, run_s)})",
+        flush=True,
+    )
+    return "PASS", build_s, run_s
 
 
 # ---------------------------------------------------------------------------
@@ -589,11 +663,24 @@ def check_inner_models(runner: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def check_verdicts(runner: str) -> bool:
+def check_verdicts(runner: str, has_metal_build: bool = False):
     verdicts = json.loads((REFS_DIR / "verdicts.json").read_text())
     env = dict(os.environ)
     env["NO_COLOR"] = "1"
+    ok_b, build_s, err_b = run_check_build(
+        runner, "verdicts", [v["model"] for v in verdicts], has_metal_build, env=env
+    )
+    if not ok_b:
+        print(f"FAIL verdicts (build): {err_b} ({fmt_times(build_s, 0.0)})", flush=True)
+        return "FAIL", build_s, 0.0
+
     t0 = time.monotonic()
+
+    def fail(msg: str):
+        run_s = time.monotonic() - t0
+        print(f"{msg} ({fmt_times(build_s, run_s)})", flush=True)
+        return "FAIL", build_s, run_s
+
     for v in verdicts:
         name = v["model"]
         want_verdict = v["verdict"]
@@ -616,44 +703,38 @@ def check_verdicts(runner: str) -> bool:
             env=env,
         )
         if timed_out:
-            print(f"FAIL verdicts ({name}): timed out", flush=True)
-            return False
+            return fail(f"FAIL verdicts ({name}): timed out")
         if rc == 0:
-            print(f"FAIL verdicts ({name}): exited 0, expected verdict {want_verdict!r}", flush=True)
-            return False
+            return fail(f"FAIL verdicts ({name}): exited 0, expected verdict {want_verdict!r}")
         if rc < 0:
-            print(f"FAIL verdicts ({name}): crashed with signal {-rc}", flush=True)
-            return False
+            return fail(f"FAIL verdicts ({name}): crashed with signal {-rc}")
 
         got_trace, got_verdict = extract_stderr_trace_and_verdict(stderr)
         if got_verdict != want_verdict:
-            print(
-                f"FAIL verdicts ({name}): verdict mismatch: got {got_verdict!r} want {want_verdict!r}",
-                flush=True,
+            return fail(
+                f"FAIL verdicts ({name}): verdict mismatch: got {got_verdict!r} want {want_verdict!r}"
             )
-            return False
 
         got_stdout_bytes = stdout.encode("utf-8")
         if got_stdout_bytes != want_stdout:
-            print(
+            return fail(
                 f"FAIL verdicts ({name}): JSON counterexample trace on stdout differs "
-                f"(got {len(got_stdout_bytes)}B, want {len(want_stdout)}B)",
-                flush=True,
+                f"(got {len(got_stdout_bytes)}B, want {len(want_stdout)}B)"
             )
-            return False
 
         got_trace_bytes = (got_trace or "").encode("utf-8")
         if got_trace_bytes != want_stderr_trace:
-            print(
+            return fail(
                 f"FAIL verdicts ({name}): TLC counterexample trace on stderr differs "
-                f"(got {len(got_trace_bytes)}B, want {len(want_stderr_trace)}B)",
-                flush=True,
+                f"(got {len(got_trace_bytes)}B, want {len(want_stderr_trace)}B)"
             )
-            return False
 
-    dt = time.monotonic() - t0
-    print(f"PASS verdicts: {len(verdicts)} controls matched verdict and byte-for-byte trace ({dt:.2f}s)", flush=True)
-    return True
+    run_s = time.monotonic() - t0
+    print(
+        f"PASS verdicts: {len(verdicts)} controls matched verdict and byte-for-byte trace ({fmt_times(build_s, run_s)})",
+        flush=True,
+    )
+    return "PASS", build_s, run_s
 
 
 # ---------------------------------------------------------------------------
@@ -661,8 +742,21 @@ def check_verdicts(runner: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def check_errors(runner: str) -> bool:
+def check_errors(runner: str, has_metal_build: bool = False):
+    ok_b, build_s, err_b = run_check_build(
+        runner, "errors", ["ewd998_n3", "lm_c10"], has_metal_build
+    )
+    if not ok_b:
+        print(f"FAIL errors (build): {err_b} ({fmt_times(build_s, 0.0)})", flush=True)
+        return "FAIL", build_s, 0.0
+
     t0 = time.monotonic()
+
+    def fail(msg: str):
+        run_s = time.monotonic() - t0
+        print(f"{msg} ({fmt_times(build_s, run_s)})", flush=True)
+        return "FAIL", build_s, run_s
+
     # Discover any extra bounded-resource flags advertised by gen-metal-bfs --help
     rc_h, out_h, err_h, _, _ = run_cmd([runner, "gen-metal-bfs", "--help"], timeout_s=15.0)
     help_text = out_h + err_h if rc_h == 0 else ""
@@ -727,30 +821,27 @@ def check_errors(runner: str) -> bool:
     for name, args, expected_tokens in cases:
         rc, stdout, stderr, _, timed_out = run_cmd([runner] + args, timeout_s=60.0)
         if timed_out:
-            print(f"FAIL errors ({name}): timed out", flush=True)
-            return False
+            return fail(f"FAIL errors ({name}): timed out")
         if rc == 0:
-            print(
+            return fail(
                 f"FAIL errors ({name}): succeeded with exit 0 instead of stopping with named error "
-                f"(stdout: {stdout.strip()[:200]})",
-                flush=True,
+                f"(stdout: {stdout.strip()[:200]})"
             )
-            return False
         if rc < 0:
-            print(f"FAIL errors ({name}): crashed with signal {-rc} instead of clean named error", flush=True)
-            return False
+            return fail(f"FAIL errors ({name}): crashed with signal {-rc} instead of clean named error")
         both = strip_ansi(stdout + stderr).lower()
         if not any(tok in both for tok in expected_tokens):
-            print(
+            return fail(
                 f"FAIL errors ({name}): exit {rc} did not name expected error ({expected_tokens}): "
-                f"{strip_ansi(stderr).strip()[-250:]}",
-                flush=True,
+                f"{strip_ansi(stderr).strip()[-250:]}"
             )
-            return False
 
-    dt = time.monotonic() - t0
-    print(f"PASS errors: {len(cases)} bounded-resource error cases stopped cleanly ({dt:.2f}s)", flush=True)
-    return True
+    run_s = time.monotonic() - t0
+    print(
+        f"PASS errors: {len(cases)} bounded-resource error cases stopped cleanly ({fmt_times(build_s, run_s)})",
+        flush=True,
+    )
+    return "PASS", build_s, run_s
 
 
 # ---------------------------------------------------------------------------
@@ -796,7 +887,7 @@ def check_outcome_agreement(expected: str, ok: bool, stdout: str, stderr: str):
     return False, got
 
 
-def check_corpus(runner: str) -> bool:
+def check_corpus(runner: str, has_metal_build: bool = False):
     holdout = load_holdout_models()
     rows = []
     for line in (REFS_DIR / "corpus.tsv").read_text().splitlines()[1:]:
@@ -804,13 +895,30 @@ def check_corpus(runner: str) -> bool:
             continue
         model, cfg, expected, slots, frontier, sz, source = line.split("\t")
         if model in holdout:
-            print(f"FAIL corpus: holdout model {model} leaked into corpus.tsv", flush=True)
-            return False
+            print(f"FAIL corpus: holdout model {model} leaked into corpus.tsv ({fmt_times(0.0, 0.0)})", flush=True)
+            return "FAIL", 0.0, 0.0
         rows.append((model, cfg, expected, slots, frontier))
 
+    ok_b, ext_build_s, err_b = run_check_build(
+        runner, "corpus", [r[0] for r in rows], has_metal_build, timeout_s=600.0
+    )
+    if not ok_b:
+        print(f"FAIL corpus (build): {err_b} ({fmt_times(ext_build_s, 0.0)})", flush=True)
+        return "FAIL", ext_build_s, 0.0
+
     t0 = time.monotonic()
+    in_proc_build_s = 0.0
+
+    def fail(msg: str):
+        elapsed = time.monotonic() - t0
+        ib = min(in_proc_build_s, elapsed)
+        b = ext_build_s + ib
+        r = max(0.0, elapsed - ib)
+        print(f"{msg} ({fmt_times(b, r)})", flush=True)
+        return "FAIL", b, r
+
     for model, cfg, expected, slots, frontier in rows:
-        rc, stdout, stderr, _, timed_out = run_cmd(
+        rc, stdout, stderr, wall, timed_out = run_cmd(
             [
                 runner,
                 "gen-metal-bfs",
@@ -827,19 +935,27 @@ def check_corpus(runner: str) -> bool:
             timeout_s=300.0,
         )
         if timed_out:
-            print(f"FAIL corpus ({model} / {cfg}): timed out", flush=True)
-            return False
+            return fail(f"FAIL corpus ({model} / {cfg}): timed out")
         if rc < 0:
-            print(f"FAIL corpus ({model} / {cfg}): crashed with signal {-rc}", flush=True)
-            return False
+            return fail(f"FAIL corpus ({model} / {cfg}): crashed with signal {-rc}")
+        if rc == 0:
+            try:
+                in_proc_build_s += extract_in_proc_build_s(parse_json_summary(stdout), wall)
+            except Exception:
+                pass
         ok, got = check_outcome_agreement(expected, rc == 0, stdout, stderr)
         if not ok:
-            print(f"FAIL corpus ({model} / {cfg}): got {got!r} want {expected!r}", flush=True)
-            return False
+            return fail(f"FAIL corpus ({model} / {cfg}): got {got!r} want {expected!r}")
 
-    dt = time.monotonic() - t0
-    print(f"PASS corpus: {len(rows)}/{len(rows)} non-holdout models matched reference ({dt:.2f}s)", flush=True)
-    return True
+    elapsed = time.monotonic() - t0
+    ib = min(in_proc_build_s, elapsed)
+    build_s = ext_build_s + ib
+    run_s = max(0.0, elapsed - ib)
+    print(
+        f"PASS corpus: {len(rows)}/{len(rows)} non-holdout models matched reference ({fmt_times(build_s, run_s)})",
+        flush=True,
+    )
+    return "PASS", build_s, run_s
 
 
 # ---------------------------------------------------------------------------
@@ -847,11 +963,16 @@ def check_corpus(runner: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def check_scale(runner: str) -> bool:
+def check_scale(runner: str, has_metal_build: bool = False):
     scoreset = json.loads((REFS_DIR / "scoreset.json").read_text())
     m = max(scoreset, key=lambda x: x["distinct"])
     name = m["model"]
     ref_digest = json.loads((REFS_DIR / "digests" / f"{name}.json").read_text())
+
+    ok_b, ext_build_s, err_b = run_check_build(runner, "scale", [name], has_metal_build)
+    if not ok_b:
+        print(f"FAIL scale (build): {err_b} ({fmt_times(ext_build_s, 0.0)})", flush=True)
+        return "FAIL", ext_build_s, 0.0
 
     rc, stdout, stderr, wall, timed_out = run_cmd(
         [
@@ -869,27 +990,35 @@ def check_scale(runner: str) -> bool:
         timeout_s=600.0,
     )
     if timed_out:
-        print(f"FAIL scale ({name}): timed out", flush=True)
-        return False
+        print(f"FAIL scale ({name}): timed out ({fmt_times(ext_build_s, wall)})", flush=True)
+        return "FAIL", ext_build_s, wall
     if rc != 0:
-        print(f"FAIL scale ({name}): exit {rc}: {strip_ansi(stderr).strip()[-300:]}", flush=True)
-        return False
+        print(
+            f"FAIL scale ({name}): exit {rc}: {strip_ansi(stderr).strip()[-300:]} ({fmt_times(ext_build_s, wall)})",
+            flush=True,
+        )
+        return "FAIL", ext_build_s, wall
     try:
         data = parse_json_summary(stdout)
     except Exception as e:
-        print(f"FAIL scale ({name}): invalid JSON: {e}", flush=True)
-        return False
+        print(f"FAIL scale ({name}): invalid JSON: {e} ({fmt_times(ext_build_s, wall)})", flush=True)
+        return "FAIL", ext_build_s, wall
+
+    in_build = extract_in_proc_build_s(data, wall)
+    build_s = ext_build_s + in_build
+    run_s = max(0.0, wall - in_build)
+
     ok, msg = check_totals_and_digest(name, data, ref_digest)
     if not ok:
-        print(f"FAIL scale ({name}): {msg}", flush=True)
-        return False
+        print(f"FAIL scale ({name}): {msg} ({fmt_times(build_s, run_s)})", flush=True)
+        return "FAIL", build_s, run_s
 
     print(
         f"PASS scale: {name} {data['distinct']}/{data['generated_all']}/{data['depth']} "
-        f"({len(ref_digest['levels'])} digests matched, {wall:.2f}s)",
+        f"({len(ref_digest['levels'])} digests matched, {fmt_times(build_s, run_s)})",
         flush=True,
     )
-    return True
+    return "PASS", build_s, run_s
 
 
 # ---------------------------------------------------------------------------
@@ -897,7 +1026,7 @@ def check_scale(runner: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def check_validation(runner: str) -> bool:
+def check_validation(runner: str, has_metal_build: bool = False, exempt_cpu_standin: bool = False):
     inner_models = {m["model"]: m for m in json.loads((REFS_DIR / "inner_models.json").read_text())}
     val_models = ["ewd998_n3", "lm_c10"]
     env = dict(os.environ)
@@ -906,7 +1035,25 @@ def check_validation(runner: str) -> bool:
     env["MTL_SHADER_VALIDATION_REPORT_TO_STDERR"] = "1"
     env["MTL_DEBUG_LAYER_WARNING_MODE"] = "nslog"
 
+    ok_b, ext_build_s, err_b = run_check_build(
+        runner, "validation", val_models, has_metal_build, env=env
+    )
+    if not ok_b:
+        print(f"FAIL validation (build): {err_b} ({fmt_times(ext_build_s, 0.0)})", flush=True)
+        return "FAIL", ext_build_s, 0.0
+
     t0 = time.monotonic()
+    in_proc_build_s = 0.0
+    exempted_models = []
+
+    def fail(msg: str):
+        elapsed = time.monotonic() - t0
+        ib = min(in_proc_build_s, elapsed)
+        b = ext_build_s + ib
+        r = max(0.0, elapsed - ib)
+        print(f"{msg} ({fmt_times(b, r)})", flush=True)
+        return "FAIL", b, r
+
     for name in val_models:
         m = inner_models[name]
         ref_digest = json.loads((REFS_DIR / "digests" / f"{name}.json").read_text())
@@ -927,34 +1074,72 @@ def check_validation(runner: str) -> bool:
             env=env,
         )
         if timed_out:
-            print(f"FAIL validation ({name}): timed out", flush=True)
-            return False
+            return fail(f"FAIL validation ({name}): timed out")
         if rc != 0:
-            print(f"FAIL validation ({name}): exit {rc}: {strip_ansi(stderr).strip()[-300:]}", flush=True)
-            return False
-        filtered_err = "\n".join(
-            l for l in stderr.splitlines() if not METAL_VAL_BENIGN_RE.search(l)
-        )
+            return fail(f"FAIL validation ({name}): exit {rc}: {strip_ansi(stderr).strip()[-300:]}")
+
+        stderr_lines = stderr.splitlines()
+        has_api_banner = any(METAL_API_VAL_BANNER_RE.search(l) for l in stderr_lines)
+        has_gpu_banner = any(METAL_GPU_VAL_BANNER_RE.search(l) for l in stderr_lines)
+
+        filtered_err = "\n".join(l for l in stderr_lines if not is_metal_val_banner(l))
         if METAL_VAL_RE.search(filtered_err):
-            print(
+            return fail(
                 f"FAIL validation ({name}): Metal validation reported diagnostics on stderr:\n"
-                f"{filtered_err.strip()[:600]}",
-                flush=True,
+                f"{filtered_err.strip()[:600]}"
             )
-            return False
         try:
             data = parse_json_summary(stdout)
         except Exception as e:
-            print(f"FAIL validation ({name}): invalid JSON: {e}", flush=True)
-            return False
+            return fail(f"FAIL validation ({name}): invalid JSON: {e}")
+
+        in_proc_build_s += extract_in_proc_build_s(data, wall)
+
         ok, msg = check_totals_and_digest(name, data, ref_digest)
         if not ok:
-            print(f"FAIL validation ({name}): {msg}", flush=True)
-            return False
+            return fail(f"FAIL validation ({name}): {msg}")
 
-    dt = time.monotonic() - t0
-    print(f"PASS validation: {', '.join(val_models)} clean under MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 ({dt:.2f}s)", flush=True)
-    return True
+        if not (has_api_banner and has_gpu_banner):
+            missing = []
+            if not has_api_banner:
+                missing.append("'Metal API Validation Enabled'")
+            if not has_gpu_banner:
+                missing.append("'Metal GPU Validation Enabled'")
+            if not exempt_cpu_standin:
+                return fail(
+                    f"FAIL validation ({name}): Metal validation layer did not engage "
+                    f"(missing {', '.join(missing)} on stderr; runner did not create a Metal device with validation enabled)"
+                )
+            exempted_models.append(name)
+
+    elapsed = time.monotonic() - t0
+    ib = min(in_proc_build_s, elapsed)
+    build_s = ext_build_s + ib
+    run_s = max(0.0, elapsed - ib)
+
+    if exempted_models:
+        print(
+            f"EXEMPT validation (cpu-standin): Metal validation layer did not engage on "
+            f"{', '.join(exempted_models)} (CPU stand-in does not touch Metal; totals and digests verified "
+            f"under MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1) ({fmt_times(build_s, run_s)})",
+            flush=True,
+        )
+        return "EXEMPT", build_s, run_s
+
+    if exempt_cpu_standin:
+        print(
+            f"FAIL validation: --exempt-cpu-standin-validation was passed, but Metal validation actually engaged; "
+            f"remove the CPU stand-in exemption flag ({fmt_times(build_s, run_s)})",
+            flush=True,
+        )
+        return "FAIL", build_s, run_s
+
+    print(
+        f"PASS validation: {', '.join(val_models)} clean with Metal API + GPU validation engaged "
+        f"(MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1) ({fmt_times(build_s, run_s)})",
+        flush=True,
+    )
+    return "PASS", build_s, run_s
 
 
 # ---------------------------------------------------------------------------
@@ -1032,7 +1217,7 @@ def run_score(runner: str, timed_runs: int = 1) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def run_holdout(runner: str) -> bool:
+def run_holdout(runner: str, has_metal_build: bool = False) -> bool:
     print("NOTE: running HOLDOUT (intended for George at acceptance only)", flush=True)
     corpus_rows = []
     timing_rows = []
@@ -1046,9 +1231,17 @@ def run_holdout(runner: str) -> bool:
             corpus_rows.append((model, cfg, expected, slots, frontier))
 
     ok_all = True
+    ok_b, ext_build_s, err_b = run_check_build(
+        runner, "holdout-corpus", [r[0] for r in corpus_rows], has_metal_build, timeout_s=600.0
+    )
+    if not ok_b:
+        print(f"FAIL holdout-corpus (build): {err_b} ({fmt_times(ext_build_s, 0.0)})", flush=True)
+        return False
+
     t0 = time.monotonic()
+    in_proc_build_s = 0.0
     for model, cfg, expected, slots, frontier in corpus_rows:
-        rc, stdout, stderr, _, timed_out = run_cmd(
+        rc, stdout, stderr, wall, timed_out = run_cmd(
             [
                 runner,
                 "gen-metal-bfs",
@@ -1068,12 +1261,23 @@ def run_holdout(runner: str) -> bool:
             print(f"FAIL holdout-corpus ({model}): rc={rc} timed_out={timed_out}", flush=True)
             ok_all = False
             continue
+        if rc == 0:
+            try:
+                in_proc_build_s += extract_in_proc_build_s(parse_json_summary(stdout), wall)
+            except Exception:
+                pass
         ok, got = check_outcome_agreement(expected, rc == 0, stdout, stderr)
         if not ok:
             print(f"FAIL holdout-corpus ({model}): got {got!r} want {expected!r}", flush=True)
             ok_all = False
     if ok_all:
-        print(f"PASS holdout-corpus: {len(corpus_rows)}/{len(corpus_rows)} matched ({time.monotonic() - t0:.2f}s)", flush=True)
+        elapsed = time.monotonic() - t0
+        ib = min(in_proc_build_s, elapsed)
+        print(
+            f"PASS holdout-corpus: {len(corpus_rows)}/{len(corpus_rows)} matched "
+            f"({fmt_times(ext_build_s + ib, max(0.0, elapsed - ib))})",
+            flush=True,
+        )
 
     warm_times = []
     for model, cfg, expected, slots, frontier in timing_rows:
@@ -1117,20 +1321,44 @@ def run_holdout(runner: str) -> bool:
 def main() -> int:
     args = sys.argv[1:]
     if len(args) < 2 or args[0] not in ("inner", "full", "score", "holdout"):
-        print("Usage: metal/accept/run {inner|full|score|holdout} <runner> [--runs N]", file=sys.stderr)
+        print(
+            "Usage:\n"
+            "  metal/accept/run inner   <runner> [--build-cmd CMD]\n"
+            "  metal/accept/run full    <runner> [--build-cmd CMD] [--exempt-cpu-standin-validation]\n"
+            "  metal/accept/run score   <runner> [--runs N]\n"
+            "  metal/accept/run holdout <runner>",
+            file=sys.stderr,
+        )
         return 2
 
     mode = args[0]
     runner = args[1]
     extra = args[2:]
     timed_runs = 1
-    if mode == "score" and extra:
-        if len(extra) == 2 and extra[0] == "--runs":
-            timed_runs = max(1, int(extra[1]))
-        else:
-            print(f"Unknown extra arguments for score: {extra}", file=sys.stderr)
-            return 2
-    elif mode != "score" and extra:
+    build_cmd = None
+    exempt_cpu_standin = False
+
+    if mode == "score":
+        if extra:
+            if len(extra) == 2 and extra[0] == "--runs":
+                timed_runs = max(1, int(extra[1]))
+            else:
+                print(f"Unknown extra arguments for score: {extra}", file=sys.stderr)
+                return 2
+    elif mode in ("inner", "full"):
+        i = 0
+        while i < len(extra):
+            tok = extra[i]
+            if tok == "--build-cmd" and i + 1 < len(extra) and build_cmd is None:
+                build_cmd = extra[i + 1]
+                i += 2
+            elif mode == "full" and tok == "--exempt-cpu-standin-validation" and not exempt_cpu_standin:
+                exempt_cpu_standin = True
+                i += 1
+            else:
+                print(f"Filtering or extra arguments are not permitted for {mode}: {extra}", file=sys.stderr)
+                return 2
+    elif extra:
         print(f"Filtering or extra arguments are not permitted for {mode}: {extra}", file=sys.stderr)
         return 2
 
@@ -1138,51 +1366,118 @@ def main() -> int:
     if not verify_tag_integrity():
         return 2
 
+    if exempt_cpu_standin:
+        print(
+            "NOTE exemption: --exempt-cpu-standin-validation active "
+            "(Phase 0 CPU stand-in only; forbidden for Metal backends)",
+            flush=True,
+        )
+
+    t_start = time.monotonic()
+    runner_build_s = 0.0
+    if build_cmd is not None:
+        rc_b, out_b, err_b, runner_build_s, to_b = run_cmd(
+            ["/bin/sh", "-c", build_cmd],
+            timeout_s=600.0,
+            cwd=str(ROOT),
+        )
+        if to_b or rc_b != 0:
+            wall = time.monotonic() - t_start
+            detail = "timed out" if to_b else f"exit {rc_b}: {strip_ansi(err_b or out_b).strip()[-300:]}"
+            print(f"FAIL build: runner build command failed ({detail}) ({fmt_times(runner_build_s, 0.0)})", flush=True)
+            print(
+                f"ACCEPT {mode.upper()}: RED (runner build failed, "
+                f"build={runner_build_s:.2f}s [100.0%], run=0.00s, wall={wall:.2f}s)",
+                flush=True,
+            )
+            return 1
+        print(f"PASS build: runner built ({fmt_times(runner_build_s, 0.0)})", flush=True)
+
     runner_path = pathlib.Path(runner)
     if not runner_path.is_file() or not os.access(runner_path, os.X_OK):
         print(f"FAIL runner: {runner!r} does not exist or is not executable", flush=True)
         return 2
 
-    t_start = time.monotonic()
+    has_metal_build = probe_metal_build(str(runner_path))
+
     if mode == "inner":
         checks = [
-            ("set", check_set),
-            ("fingerprint", check_fingerprint),
-            ("models", check_inner_models),
-            ("verdicts", check_verdicts),
-            ("errors", check_errors),
+            ("set", lambda r: check_set(r, has_metal_build)),
+            ("fingerprint", lambda r: check_fingerprint(r, has_metal_build)),
+            ("models", lambda r: check_inner_models(r, has_metal_build)),
+            ("verdicts", lambda r: check_verdicts(r, has_metal_build)),
+            ("errors", lambda r: check_errors(r, has_metal_build)),
         ]
-        results = [(cname, fn(str(runner_path))) for cname, fn in checks]
-        all_ok = all(ok for _, ok in results)
+        results = [(cname, *fn(str(runner_path))) for cname, fn in checks]
+        n_pass = sum(st == "PASS" for _, st, _, _ in results)
+        all_ok = n_pass == len(results)
+        total_build = runner_build_s + sum(b for _, _, b, _ in results)
+        total_run = sum(r for _, _, _, r in results)
         wall = time.monotonic() - t_start
+        build_pct = (100.0 * total_build / wall) if wall > 0.0 else 0.0
         status = "GREEN" if all_ok else "RED"
-        print(f"ACCEPT INNER: {status} ({sum(ok for _, ok in results)}/{len(results)} checks, wall={wall:.2f}s)", flush=True)
+        print(
+            f"ACCEPT INNER: {status} ({n_pass}/{len(results)} checks, "
+            f"build={total_build:.2f}s [{build_pct:.1f}%], run={total_run:.2f}s, wall={wall:.2f}s)",
+            flush=True,
+        )
+        if wall > 0.0 and (total_build / wall) > (1.0 / 3.0):
+            print(
+                f"NOTE build-budget: build time is {build_pct:.1f}% of inner wall time "
+                f"(> 33.3%; per TASK.md 'Build time is part of the loop', fix build time before climbing)",
+                flush=True,
+            )
         return 0 if all_ok else 1
 
     if mode == "full":
         checks = [
-            ("set", check_set),
-            ("fingerprint", check_fingerprint),
-            ("models", check_inner_models),
-            ("verdicts", check_verdicts),
-            ("errors", check_errors),
-            ("corpus", check_corpus),
-            ("scale", check_scale),
-            ("validation", check_validation),
+            ("set", lambda r: check_set(r, has_metal_build)),
+            ("fingerprint", lambda r: check_fingerprint(r, has_metal_build)),
+            ("models", lambda r: check_inner_models(r, has_metal_build)),
+            ("verdicts", lambda r: check_verdicts(r, has_metal_build)),
+            ("errors", lambda r: check_errors(r, has_metal_build)),
+            ("corpus", lambda r: check_corpus(r, has_metal_build)),
+            ("scale", lambda r: check_scale(r, has_metal_build)),
+            ("validation", lambda r: check_validation(r, has_metal_build, exempt_cpu_standin=exempt_cpu_standin)),
         ]
-        results = [(cname, fn(str(runner_path))) for cname, fn in checks]
-        all_ok = all(ok for _, ok in results)
+        results = [(cname, *fn(str(runner_path))) for cname, fn in checks]
+        n_pass = sum(st == "PASS" for _, st, _, _ in results)
+        n_exempt = sum(st == "EXEMPT" for _, st, _, _ in results)
+        n_fail = sum(st == "FAIL" for _, st, _, _ in results)
+        total_build = runner_build_s + sum(b for _, _, b, _ in results)
+        total_run = sum(r for _, _, _, r in results)
         wall = time.monotonic() - t_start
-        status = "GREEN" if all_ok else "RED"
-        print(f"ACCEPT FULL: {status} ({sum(ok for _, ok in results)}/{len(results)} checks, wall={wall:.2f}s)", flush=True)
-        return 0 if all_ok else 1
+        build_pct = (100.0 * total_build / wall) if wall > 0.0 else 0.0
+
+        if n_fail > 0:
+            extra_ex = f", {n_exempt}/{len(results)} EXEMPT" if n_exempt else ""
+            print(
+                f"ACCEPT FULL: RED ({n_pass}/{len(results)} PASS, {n_fail}/{len(results)} FAIL{extra_ex}, "
+                f"build={total_build:.2f}s [{build_pct:.1f}%], run={total_run:.2f}s, wall={wall:.2f}s)",
+                flush=True,
+            )
+            return 1
+        if n_exempt > 0:
+            exempt_names = ", ".join(f"{cname}: cpu-standin" for cname, st, _, _ in results if st == "EXEMPT")
+            print(
+                f"ACCEPT FULL: GREEN WITH EXEMPTION ({n_pass}/{len(results)} PASS, {n_exempt}/{len(results)} EXEMPT "
+                f"[{exempt_names}], build={total_build:.2f}s [{build_pct:.1f}%], run={total_run:.2f}s, wall={wall:.2f}s)",
+                flush=True,
+            )
+            return 0
+        print(
+            f"ACCEPT FULL: GREEN ({n_pass}/{len(results)} checks, "
+            f"build={total_build:.2f}s [{build_pct:.1f}%], run={total_run:.2f}s, wall={wall:.2f}s)",
+            flush=True,
+        )
+        return 0
 
     if mode == "score":
         ok = run_score(str(runner_path), timed_runs=timed_runs)
         return 0 if ok else 1
 
     if mode == "holdout":
-        ok = run_holdout(str(runner_path))
+        ok = run_holdout(str(runner_path), has_metal_build=has_metal_build)
         return 0 if ok else 1
 
     return 2

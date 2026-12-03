@@ -285,6 +285,7 @@ pub fn bfs<P: Spec>(
             "slots": slots,
             "frontier": frontier,
             "alloc_s": alloc_s,
+            "build_s": 0.0,
             "inline": inline,
             "levels": per_level,
         }),
@@ -433,6 +434,16 @@ pub fn set(capacity: u64, keys_path: &Path, rounds: u32, threads: usize) -> Resu
         writeln!(out, "{k:016x} {nc} {member}")?;
     }
     out.flush()?;
+    Ok(())
+}
+
+/// Phase 0 `metal-build`: validates requested model names (already checked in `Cmd::validate`).
+///
+/// The Phase 0 CPU stand-in statically links generated models into `tla-gpu-host`, so per-check
+/// compilation is a no-op here. Phase 1/2 split Metal backends use this hook to compile and cache
+/// per-model libraries and Metal shaders ahead of each check so build time is clocked separately
+/// from run time.
+pub fn build(_check: &str, _models: &[String]) -> Result<()> {
     Ok(())
 }
 

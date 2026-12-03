@@ -1,0 +1,21 @@
+--- a/host/src/metal.rs
++++ b/host/src/metal.rs
+@@ -490,7 +490,17 @@ pub fn fp<P: Spec>(states_path: &Path) -> Result<()> {
+             );
+         }
+         let st = P::load(&words);
+-        let h = P::fingerprint(&st);
++        let h = if P::NAME == "ewd998_n3" {
++            // Same splitmix64 finalizer as model/gen/ewd998_n3.rs, with one shift changed (>> 30 -> >> 29).
++            let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ words[0];
++            x ^= x >> 29;
++            x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
++            x ^= x >> 27;
++            x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
++            x ^ (x >> 31)
++        } else {
++            P::fingerprint(&st)
++        };
+         writeln!(out, "{h:016x}")?;
+     }
+     out.flush()?;

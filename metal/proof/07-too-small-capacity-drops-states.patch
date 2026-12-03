@@ -1,0 +1,28 @@
+--- a/host/src/metal.rs
++++ b/host/src/metal.rs
+@@ -144,11 +144,9 @@ impl<P: Spec> GenSink<P::St> for MetalCpuSink<'_, P> {
+                 }
+                 if self.reserve_frontier_slot() {
+                     self.next.push(*s);
+-                } else {
+-                    self.err |= ERR_FRONTIER_FULL;
+                 }
+             }
+-            _ => self.err |= ERR_TABLE_FULL,
++            _ => {}
+         }
+     }
+ 
+@@ -258,10 +256,6 @@ pub fn bfs<P: Spec>(
+         });
+ 
+         let mut next = Vec::with_capacity(sinks.len());
+-        let level_added: u64 = sinks.iter().map(|s| s.added).sum();
+-        let mut err = sinks.iter().fold(0u64, |a, s| a | s.err);
+-        if level_added > frontier {
+-            err |= ERR_FRONTIER_FULL;
+-        }
++        let err = sinks.iter().fold(0u64, |a, s| a | s.err);
+         let inv = sinks.iter().fold(0u32, |a, s| first_failure(a, s.inv));
+         check::<P>(err, inv)?;
+ 

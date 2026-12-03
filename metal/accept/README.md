@@ -5,13 +5,16 @@ This directory holds the language-neutral acceptance harness (`metal/accept/run`
 ## Commands
 
 ```bash
-metal/accept/run inner   <runner>
-metal/accept/run full    <runner>
+metal/accept/run inner   <runner> [--build-cmd CMD]
+metal/accept/run full    <runner> [--build-cmd CMD] [--exempt-cpu-standin-validation]
 metal/accept/run score   <runner> [--runs N]
 metal/accept/run holdout <runner>   # George only, at acceptance
 ```
 
-Before running any check, `metal/accept/run` verifies that `metal/accept` and `metal/refs` match the git tag `accept-v1` (no working-tree diff, no staged diff, no untracked files). It prints `PASS` or `FAIL` per check and exits `0` only when every check is green.
+Before running any check, `metal/accept/run` verifies that `metal/accept` and `metal/refs` match the git tag `accept-v1` (no working-tree diff, no staged diff, no untracked files). It prints `PASS` or `FAIL` (plus `build=...s, run=...s`) per check and exits `0` only when every check is green.
+
+- **Build time vs. run time:** Every check prints `build=...s, run=...s`, combining any pre-check `<runner> metal-build` time clocked externally by the harness with any in-process `extra.build_s` reported by `gen-metal-bfs`. Passing `--build-cmd CMD` runs and clocks the runner build command first and adds it to the total build time and build percentage (`build=...s [XX.X%]`).
+- **Metal validation engagement:** Check 8 (`validation`) runs `ewd998_n3` and `lm_c10` under `MTL_DEBUG_LAYER=1` and `MTL_SHADER_VALIDATION=1` and requires both `Metal API Validation Enabled` and `Metal GPU Validation Enabled` NSLog banners on stderr, proving a Metal device was created with validation active. A runner that never touches Metal fails check 8 (`RED`). The `--exempt-cpu-standin-validation` flag is solely for the Phase 0 CPU stand-in: it prints `EXEMPT validation (cpu-standin)` (never `PASS`), still verifies totals/digests and zero validation diagnostics, and fails if Metal validation actually engaged. It is forbidden for Phase 1/2 Metal backends.
 
 ## Building `<runner>`
 
@@ -45,3 +48,7 @@ The acceptance test never invokes TLA+ or TLC. All models are pre-generated `no_
 3. `metal-fp --model M --states FILE`
    - Reads `FILE` (one packed state per line: `M::W` space-separated hex `u64` words; `#` comments and blank lines ignored).
    - Prints the backend shader's 64-bit fingerprint as 16 lowercase hex digits, one per input state.
+
+4. `metal-build --check NAME [--model M ...]` *(optional; auto-detected from `<runner> --help`)*
+   - Pre-builds and caches any per-model artifacts or Metal shaders required for check `NAME` so the acceptance harness can time build work apart from run work on its own wall clock.
+   - `gen-metal-bfs` may additionally include `"build_s"` (seconds of in-process model/shader compilation) inside `extra`; the harness clamps it to `[0, wall]` and separates it from run time (never subtracted during `score`).

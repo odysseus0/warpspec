@@ -175,6 +175,15 @@ enum Cmd {
         #[arg(long)]
         states: PathBuf,
     },
+    /// Pre-build or validate models and shaders for an acceptance check
+    MetalBuild {
+        /// Acceptance check name (set, fingerprint, models, verdicts, errors, corpus, scale, validation)
+        #[arg(long)]
+        check: String,
+        /// Model name(s) required by the check
+        #[arg(long = "model")]
+        models: Vec<String>,
+    },
     /// Breadth-first search of a generated model on GPU 0
     GenGpuBfs {
         #[command(flatten)]
@@ -246,6 +255,13 @@ impl Cmd {
             Cmd::MetalFp { model, .. } => {
                 if !generated::NAMES.contains(&model.as_str()) {
                     bail!("unknown generated model {model}; have {}", generated::NAMES.join(", "));
+                }
+            }
+            Cmd::MetalBuild { models, .. } => {
+                for model in models {
+                    if !generated::NAMES.contains(&model.as_str()) {
+                        bail!("unknown generated model {model}; have {}", generated::NAMES.join(", "));
+                    }
                 }
             }
             Cmd::GenGpuBfs { model, compact, candidates, spill, .. } => {
@@ -797,6 +813,9 @@ fn main() -> Result<()> {
         Cmd::MetalFp { model, states } => {
             return generated::metal_fp(&model, &states);
         }
+        Cmd::MetalBuild { check, models } => {
+            return metal::build(&check, &models);
+        }
         other => {
             let out = match run(other) {
                 Ok(out) => out,
@@ -843,6 +862,6 @@ fn run(cmd: Cmd) -> Result<Value> {
         Cmd::PcieBench { bytes, reps } => gpu::pcie_bench(bytes, reps)?,
         #[cfg(not(feature = "gpu"))]
         Cmd::GpuBfs { .. } | Cmd::FpBench { .. } | Cmd::LmGpuBfs { .. } | Cmd::GenGpuBfs { .. } | Cmd::PcieBench { .. } => unreachable!("validate refuses GPU commands without the gpu feature"),
-        Cmd::MetalSet { .. } | Cmd::MetalFp { .. } => unreachable!("handled directly in main"),
+        Cmd::MetalSet { .. } | Cmd::MetalFp { .. } | Cmd::MetalBuild { .. } => unreachable!("handled directly in main"),
     })
 }
