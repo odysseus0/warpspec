@@ -155,8 +155,7 @@ impl SharedFpTable {
         full
     }
 
-    /// Parallel rehash into a larger `SharedFpTable` at a BFS level barrier (used by auto-sizing
-    /// when `--slots` is omitted).
+    /// Parallel rehash into a larger `SharedFpTable` at a BFS level barrier.
     pub fn grow(&mut self, ctx: &MetalContext, new_cap: u64, workers: usize) -> Result<()> {
         if new_cap <= self.cap {
             return Ok(());
@@ -166,37 +165,35 @@ impl SharedFpTable {
         let n_old = old_slots.len();
         let n_workers = workers.clamp(1, 16);
         let chunk = n_old.div_ceil(n_workers).max(1);
-        let failed = AtomicBool::new(false);
 
-        std::thread::scope(|sc| {
-            for slice in old_slots.chunks(chunk) {
-                let next_ref = &next;
-                let failed_ref = &failed;
-                sc.spawn(move || {
-                    let mut batch = Vec::with_capacity(4096);
-                    for &fp in slice {
-                        if failed_ref.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        if fp != 0 {
-                            batch.push(fp);
-                            if batch.len() == 4096 {
-                                if next_ref.insert_batch_prefetched(&batch, |_, _| {}) {
-                                    failed_ref.store(true, Ordering::Relaxed);
-                                    return;
+        let failed = std::thread::scope(|sc| {
+            let handles: Vec<_> = old_slots
+                .chunks(chunk)
+                .map(|slice| {
+                    let next_ref = &next;
+                    sc.spawn(move || {
+                        let mut batch = Vec::with_capacity(4096);
+                        for &fp in slice {
+                            if fp != 0 {
+                                batch.push(fp);
+                                if batch.len() == 4096 {
+                                    if next_ref.insert_batch_prefetched(&batch, |_, _| {}) {
+                                        return true;
+                                    }
+                                    batch.clear();
                                 }
-                                batch.clear();
                             }
                         }
-                    }
-                    if !batch.is_empty() && next_ref.insert_batch_prefetched(&batch, |_, _| {}) {
-                        failed_ref.store(true, Ordering::Relaxed);
-                    }
-                });
-            }
+                        !batch.is_empty() && next_ref.insert_batch_prefetched(&batch, |_, _| {})
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .any(|h| h.join().expect("grow worker panicked"))
         });
 
-        if failed.load(Ordering::Relaxed) {
+        if failed {
             bail!("checker error: table full (rehash to {new_cap} slots failed)");
         }
         *self = next;

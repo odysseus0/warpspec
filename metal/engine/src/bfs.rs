@@ -127,10 +127,15 @@ pub fn first_failure(a: u32, b: u32) -> u32 {
 
 fn check_level_err(
     model: &LoadedModel,
-    err: u64,
+    mut err: u64,
     inv_code: u32,
+    added: u64,
+    frontier_cap: u64,
     cfg: &BfsConfig,
 ) -> Result<()> {
+    if added > frontier_cap {
+        err |= ERR_FRONTIER_FULL;
+    }
     let masked = err & !ERR_CAND_FULL;
     if masked == 0 {
         return Ok(());
@@ -230,7 +235,7 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
     let max_auto_slots = ((ram_budget / 2) / 8) as u64;
     let max_auto_frontier = ((ram_budget / 4) / (w * 8)) as u64;
 
-    let (init_slots, slots_fixed) = match cfg.slots {
+    let slots_cap = match cfg.slots {
         Some(n) => {
             if n == 0 {
                 bail!("--slots must be at least 1");
@@ -244,9 +249,9 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
                     ctx.max_buffer_len
                 );
             }
-            (n, true)
+            n
         }
-        None => ((4_194_304u64).min(max_auto_slots).max(65_536), false),
+        None => max_auto_slots.max(65_536),
     };
 
     let frontier_cap = match cfg.frontier {
@@ -282,11 +287,14 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
         );
     }
 
+    let init_slots = slots_cap
+        .min(4_194_304)
+        .max((init_len as u64).saturating_mul(2).min(slots_cap))
+        .max(1);
+
     let t_alloc = Instant::now();
     let mut table = SharedFpTable::new(ctx, init_slots)?;
-    let init_front_cap = (frontier_cap as usize)
-        .min(262_144)
-        .max(init_len.max(64));
+    let init_front_cap = (frontier_cap as usize).min(262_144).max(64);
     let mut cur_buf = ctx.alloc_shared(init_front_cap * w * 8)?;
     let mut next_buf = ctx.alloc_shared(init_front_cap * w * 8)?;
     let mut alloc_s = t_alloc.elapsed().as_secs_f64();
@@ -302,79 +310,63 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
     let start = Instant::now();
     let mut tot = Totals::default();
 
-    // Seed Init states on CPU
+    // Seed Init states on CPU through the unified commit + check path
     let init_words = model.init_words();
-    let mut cur_len = 0usize;
-    let mut seed_err = 0u64;
-    let mut seed_inv = 0u32;
-    {
-        if !slots_fixed && (init_len as u64) * 2 > table.cap {
-            let target = ((init_len as u64) * 2)
-                .next_power_of_two()
-                .min(max_auto_slots);
-            table.grow(ctx, target, workers)?;
-        }
+    let mut cur_len = {
         let mut init_fps = vec![0u64; init_len];
         if init_len > 0 {
             model.fingerprint_batch(init_words, &mut init_fps);
         }
-        let cur_slice = cur_buf.as_mut_slice::<u64>(init_front_cap * w);
-        for (i, &fp) in init_fps.iter().enumerate() {
-            match table.insert(fp) {
-                0 => {}
-                1 => {
-                    let st = &init_words[i * w..(i + 1) * w];
-                    let c = model.invariants_one(st);
-                    if c != 0 {
-                        seed_err |= ERR_INVARIANT;
-                        seed_inv = first_failure(seed_inv, c);
-                    }
-                    if (cur_len as u64) < frontier_cap {
-                        cur_slice[cur_len * w..(cur_len + 1) * w].copy_from_slice(st);
-                        cur_len += 1;
-                    } else {
-                        seed_err |= ERR_FRONTIER_FULL;
-                    }
-                }
-                _ => {
-                    seed_err |= ERR_TABLE_FULL;
-                }
-            }
+        let mut init_new = Vec::new();
+        let (init_added, seed_err, seed_inv) = commit_batch_prefetched(
+            model,
+            &table,
+            &init_fps,
+            init_words,
+            frontier_cap,
+            &mut init_new,
+        );
+        check_level_err(model, seed_err, seed_inv, init_added, frontier_cap, cfg)?;
+        let n = init_added as usize;
+        if n > 0 {
+            ensure_frontier_buf(ctx, &mut cur_buf, n, frontier_cap, w)?;
+            cur_buf
+                .as_mut_slice::<u64>(n * w)
+                .copy_from_slice(&init_new[..n * w]);
         }
-    }
-    check_level_err(model, seed_err, seed_inv, cfg)?;
+        n
+    };
     tot.gen_all += model.abi().init_generated;
     tot.gen_in += init_len as u64;
     tot.distinct += cur_len as u64;
 
     let mut per_level: Vec<[u64; 4]> = Vec::new();
-    let mut est_new_per_state: f64 = 16.0;
+    let mut est_new_per_state: f64 = 32.0;
     let mut ram_warned = false;
 
     while cur_len > 0 {
-        // Automatic level-barrier growth when `--slots` was omitted
-        if !slots_fixed {
+        // Level-barrier table growth up to `slots_cap` (`--slots` cap or auto RAM budget)
+        if table.cap < slots_cap {
             let proj_new = ((cur_len as f64) * est_new_per_state.max(2.0)).ceil() as u64;
             let needed = tot.distinct.saturating_add(proj_new.max(16_384));
-            if needed.saturating_mul(10) > table.cap.saturating_mul(7) && table.cap < max_auto_slots
-            {
+            if needed.saturating_mul(10) > table.cap.saturating_mul(7) {
                 let mut next_cap = table.cap;
                 while needed.saturating_mul(10) > next_cap.saturating_mul(7)
-                    && next_cap < max_auto_slots
+                    && next_cap < slots_cap
                 {
-                    next_cap = next_cap.saturating_mul(2).min(max_auto_slots);
+                    next_cap = next_cap.saturating_mul(4).min(slots_cap);
                 }
                 if next_cap > table.cap {
                     table.grow(ctx, next_cap, workers)?;
                 }
             }
-            if cfg.profile && !ram_warned && needed > max_auto_slots {
+            if cfg.profile && cfg.slots.is_none() && !ram_warned && needed > slots_cap {
                 eprintln!(
                     "WARNING growth: depth {} projected distinct ({}) exceeds auto table RAM budget ({} slots / {:.1} GB)",
                     tot.depth,
                     needed,
-                    max_auto_slots,
-                    (max_auto_slots as f64 * 8.0) / 1e9
+                    slots_cap,
+                    (slots_cap as f64 * 8.0) / 1e9
                 );
                 ram_warned = true;
             }
@@ -451,16 +443,12 @@ pub fn run_bfs(ctx: &MetalContext, model: &LoadedModel, cfg: &BfsConfig) -> Resu
                 )
             };
 
-        let mut final_err = lvl_err;
-        if lvl_added > frontier_cap {
-            final_err |= ERR_FRONTIER_FULL;
-        }
-        check_level_err(model, final_err, lvl_inv, cfg)?;
+        check_level_err(model, lvl_err, lvl_inv, lvl_added, frontier_cap, cfg)?;
 
-        // Update exponential moving upper estimate of new-states-per-frontier-state for auto-sizing
+        // Update exponential moving upper estimate of new-states-per-frontier-state for level-barrier growth
         if cur_len > 0 {
             let observed = (lvl_added as f64) / (cur_len as f64);
-            est_new_per_state = (observed * 1.5).max(est_new_per_state * 0.75).clamp(1.0, 64.0);
+            est_new_per_state = (observed * 1.5).max(est_new_per_state * 0.75).clamp(1.0, 256.0);
         }
 
         // Copy per-worker new state vectors into contiguous `next_buf` shared Metal buffer
