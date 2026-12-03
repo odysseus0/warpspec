@@ -784,7 +784,7 @@ pub(crate) fn summary<P: Spec>(mode: &str, t: &Totals, secs: f64, extra: Value) 
     })
 }
 
-pub fn cpu_bfs(args: &GenArgs, threads: usize, slots: u64, compact: Option<u64>, spill: &crate::spill::SpillArgs) -> Result<Value> {
+pub fn cpu_bfs(args: &GenArgs, threads: usize, slots: u64, compact: Option<u64>, digests: bool, spill: &crate::spill::SpillArgs) -> Result<Value> {
     let t = args.trace;
     if !args.skip_liveness && with_model!(args.model.as_str(), P, Ok::<bool, Report>(P::LIVE))? {
         if compact.is_some() {
@@ -798,11 +798,24 @@ pub fn cpu_bfs(args: &GenArgs, threads: usize, slots: u64, compact: Option<u64>,
         (Some(nb), Some(cfg)) => with_model!(args.model.as_str(), P, traced::<P>(crate::spill::cpu::run::<P>(args.inline, threads, slots, nb, &cfg), t, threads)),
         (Some(nb), None) => with_model!(args.model.as_str(), P, traced::<P>(cpu_compact_of::<P>(args.inline, threads, slots, nb), t, threads)),
         (None, Some(_)) => bail!("--spill keeps the hot tier of the visited set in the compact set; it needs --compact"),
-        (None, None) => with_model!(args.model.as_str(), P, traced::<P>(cpu_bfs_of::<P>(args.inline, threads, slots), t, threads)),
+        (None, None) => with_model!(args.model.as_str(), P, traced::<P>(cpu_bfs_of::<P>(args.inline, threads, slots, digests), t, threads)),
     }
 }
 
-fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, slots: u64) -> Result<Value> {
+pub fn metal_bfs(args: &GenArgs, threads: usize, slots: u64, frontier: u64, digests: bool) -> Result<Value> {
+    if !args.skip_liveness && with_model!(args.model.as_str(), P, Ok::<bool, Report>(P::LIVE))? {
+        bail!("the Metal driver checks safety only; run gen-cpu-bfs for the model's liveness PROPERTIES, or pass --skip-liveness");
+    }
+
+    let t = args.trace;
+    with_model!(args.model.as_str(), P, traced::<P>(crate::metal::bfs::<P>(args.inline, threads, slots, frontier, digests), t, threads))
+}
+
+pub fn metal_fp(model: &str, states: &std::path::Path) -> Result<()> {
+    with_model!(model, P, crate::metal::fp::<P>(states))
+}
+
+fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, slots: u64, digests: bool) -> Result<Value> {
     let t_alloc = Instant::now();
     let table = FpTable::new(slots);
     let alloc_s = t_alloc.elapsed().as_secs_f64();
@@ -822,11 +835,17 @@ fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, slots: u64) -> Result<Value
     // the frontier stays as each thread's own vector, so no level is copied into one
     // buffer; work is handed out in chunks of one segment
     let mut cur: Vec<Vec<P::St>> = vec![seed.next];
+    let mut per_level: Vec<[u64; 4]> = Vec::new();
     const CHUNK: usize = 1024;
     loop {
         let width: usize = cur.iter().map(Vec::len).sum();
         if width == 0 {
             break;
+        }
+
+        if digests {
+            let d = crate::accept_digest::digest_segments(tot.depth, &cur, threads, P::fingerprint);
+            per_level.push(d.as_array());
         }
 
         tot.depth += 1;
@@ -871,7 +890,12 @@ fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, slots: u64) -> Result<Value
     }
 
     let secs = start.elapsed().as_secs_f64();
-    Ok(summary::<P>("cpu", &tot, secs, json!({"threads": threads, "slots": slots, "alloc_s": alloc_s, "inline": inline})))
+    let extra = if digests {
+        json!({"threads": threads, "slots": slots, "alloc_s": alloc_s, "inline": inline, "levels": per_level})
+    } else {
+        json!({"threads": threads, "slots": slots, "alloc_s": alloc_s, "inline": inline})
+    };
+    Ok(summary::<P>("cpu", &tot, secs, extra))
 }
 
 #[cfg(feature = "gpu")]

@@ -4,6 +4,7 @@
 //! same way, and `gen-*` commands run models tla-gpu-gen wrote (src/generated.rs). Each
 //! prints one JSON object
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -14,11 +15,15 @@ use serde_json::{Value, json};
 #[path = "../../model/ewd998.rs"]
 mod ewd998;
 
+#[path = "../../metal/accept/digest.rs"]
+pub(crate) mod accept_digest;
+
 use ewd998::{Params, Sink};
 
 mod generated;
 mod lamport;
 mod liveness;
+mod metal;
 mod spill;
 mod trace;
 
@@ -123,8 +128,52 @@ enum Cmd {
         /// (model/cset.rs; 12 states a bucket at >= 2^28 buckets) instead of 8-byte slots
         #[arg(long)]
         compact: Option<u64>,
+        /// Include per-level `[depth, count, sum, xor]` digests in `extra.levels`
+        #[arg(long)]
+        digests: bool,
         #[command(flatten)]
         spill: spill::SpillArgs,
+    },
+    /// Breadth-first search of a generated model through the Metal adapter
+    GenMetalBfs {
+        #[command(flatten)]
+        model: generated::GenArgs,
+        /// CPU worker threads
+        #[arg(long, default_value_t = 16)]
+        threads: usize,
+        /// Visited-set / hash-table slot capacity
+        #[arg(long, default_value_t = 1 << 27)]
+        slots: u64,
+        /// Frontier capacity, in states
+        #[arg(long, default_value_t = 1 << 28)]
+        frontier: u64,
+        /// Omit per-level host digests from `extra.levels` (for timing runs)
+        #[arg(long)]
+        no_digests: bool,
+    },
+    /// Run the backend's deduplication set on batches of u64 keys
+    MetalSet {
+        /// Target capacity in distinct keys
+        #[arg(long)]
+        capacity: u64,
+        /// File of BATCH / QUERY hex u64 keys
+        #[arg(long)]
+        keys: PathBuf,
+        /// Submissions per key within each batch
+        #[arg(long, default_value_t = 1)]
+        rounds: u32,
+        /// CPU worker threads
+        #[arg(long, default_value_t = 16)]
+        threads: usize,
+    },
+    /// Compute the backend's fingerprint for each packed state in FILE
+    MetalFp {
+        /// Generated model name
+        #[arg(long)]
+        model: String,
+        /// File of packed states (W hex u64 words per line)
+        #[arg(long)]
+        states: PathBuf,
     },
     /// Breadth-first search of a generated model on GPU 0
     GenGpuBfs {
@@ -188,6 +237,17 @@ impl Cmd {
                 model.params()?;
             }
             Cmd::GenCpuBfs { model, compact, spill, .. } => check_gen(model, *compact, spill)?,
+            Cmd::GenMetalBfs { model, .. } => {
+                if !generated::NAMES.contains(&model.model.as_str()) {
+                    bail!("unknown generated model {}; have {}", model.model, generated::NAMES.join(", "));
+                }
+            }
+            Cmd::MetalSet { .. } => {}
+            Cmd::MetalFp { model, .. } => {
+                if !generated::NAMES.contains(&model.as_str()) {
+                    bail!("unknown generated model {model}; have {}", generated::NAMES.join(", "));
+                }
+            }
             Cmd::GenGpuBfs { model, compact, candidates, spill, .. } => {
                 check_gen(model, *compact, spill)?;
                 if candidates.is_some() && compact.is_none() {
@@ -233,11 +293,10 @@ const ERR_SET_FULL: u64 = 32;
 const TAG: u64 = 1 << 63;
 const MAX_PROBE: u32 = 1 << 16;
 
-/// Length in words of a device buffer of `n` entries of `words` words each. The kernels
+/// Length in words of a buffer of `n` entries of `words` words each. The kernels
 /// take `n` as their capacity, so a product that wraps would leave them writing past a
 /// short allocation; this fails instead, and leaves room for the driver's byte count
-#[cfg(feature = "gpu")]
-fn buf_len(n: u64, words: usize) -> Result<usize> {
+pub(crate) fn buf_len(n: u64, words: usize) -> Result<usize> {
     usize::try_from(n)
         .ok()
         .and_then(|n| n.checked_mul(words))
@@ -731,28 +790,38 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let out = match run(cmd) {
-        Ok(out) => out,
-        Err(e) => {
-            // a counterexample goes to stderr as TLC prints it and to stdout as the run's JSON
-            if let Some(stop) = e.downcast_ref::<generated::Stopped>()
-                && let Some(t) = &stop.trace
-            {
-                eprint!("{}", t.text);
-                println!("{}", t.json);
+    match cmd {
+        Cmd::MetalSet { capacity, keys, rounds, threads } => {
+            return metal::set(capacity, &keys, rounds, threads);
+        }
+        Cmd::MetalFp { model, states } => {
+            return generated::metal_fp(&model, &states);
+        }
+        other => {
+            let out = match run(other) {
+                Ok(out) => out,
+                Err(e) => {
+                    // a counterexample goes to stderr as TLC prints it and to stdout as the run's JSON
+                    if let Some(stop) = e.downcast_ref::<generated::Stopped>()
+                        && let Some(t) = &stop.trace
+                    {
+                        eprint!("{}", t.text);
+                        println!("{}", t.json);
+                    }
+
+                    return Err(e);
+                }
+            };
+
+            println!("{out}");
+            // a violated property is the run's verdict, printed above; the exit code tells it apart
+            if out.get("status").and_then(Value::as_str).is_some_and(|s| s != "ok") {
+                std::process::exit(1);
             }
 
-            return Err(e);
+            Ok(())
         }
-    };
-
-    println!("{out}");
-    // a violated property is the run's verdict, printed above; the exit code tells it apart
-    if out.get("status").and_then(Value::as_str).is_some_and(|s| s != "ok") {
-        std::process::exit(1);
     }
-
-    Ok(())
 }
 
 /// Runs one command; its JSON result
@@ -764,7 +833,8 @@ fn run(cmd: Cmd) -> Result<Value> {
         Cmd::LmGpuBfs { model, slots, frontier, levels } => lamport::gpu::bfs(model.params()?, model.inline, slots, frontier, levels)?,
         #[cfg(feature = "gpu")]
         Cmd::GpuBfs { model, slots, frontier, levels } => gpu::bfs(model.params()?, slots, frontier, levels)?,
-        Cmd::GenCpuBfs { model, threads, slots, compact, spill } => generated::cpu_bfs(&model, threads, slots, compact, &spill)?,
+        Cmd::GenCpuBfs { model, threads, slots, compact, digests, spill } => generated::cpu_bfs(&model, threads, slots, compact, digests, &spill)?,
+        Cmd::GenMetalBfs { model, threads, slots, frontier, no_digests } => generated::metal_bfs(&model, threads, slots, frontier, !no_digests)?,
         #[cfg(feature = "gpu")]
         Cmd::GenGpuBfs { model, slots, frontier, candidates, levels, compact, spill } => generated::gpu::bfs(&model, slots, frontier, candidates.unwrap_or(frontier), levels, compact, &spill)?,
         #[cfg(feature = "gpu")]
@@ -773,5 +843,6 @@ fn run(cmd: Cmd) -> Result<Value> {
         Cmd::PcieBench { bytes, reps } => gpu::pcie_bench(bytes, reps)?,
         #[cfg(not(feature = "gpu"))]
         Cmd::GpuBfs { .. } | Cmd::FpBench { .. } | Cmd::LmGpuBfs { .. } | Cmd::GenGpuBfs { .. } | Cmd::PcieBench { .. } => unreachable!("validate refuses GPU commands without the gpu feature"),
+        Cmd::MetalSet { .. } | Cmd::MetalFp { .. } => unreachable!("handled directly in main"),
     })
 }
