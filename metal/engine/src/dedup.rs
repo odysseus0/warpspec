@@ -1,17 +1,20 @@
-//! Deduplication data structures and `metal-set` adapter.
+//! Unified-memory visited set (`SharedFpTable`) and `metal-set` adapter.
 //!
-//! All structures operate on 64-bit nonzero fingerprints (`0` = empty sentinel) and support
-//! >4 GB capacities via 64-bit indexing everywhere.
+//! Single visited-set representation shared by both deduplication paths (thin-level CPU and
+//! wide-level Design A+ GPU read-only filter + CPU 64-bit CAS). Operates on 64-bit nonzero
+//! fingerprints (`0` = empty sentinel) with 64-bit indexing everywhere (> 4 GB safe).
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use color_eyre::eyre::{Context, Result, bail};
 
-use crate::metal_rt::{MetalContext, SharedBuffer};
+use crate::metal_rt::{
+    MetalContext, SetFilterParams, SharedBuffer, bind_buffer, bind_bytes,
+};
 
 pub const MAX_PROBE: u32 = 1 << 16;
 
@@ -67,7 +70,7 @@ pub fn checked_buf_bytes(entries: u64, words_per_entry: usize) -> Result<usize> 
 
 /// Shared unified-memory open-addressed 64-bit fingerprint hash table.
 /// Backed by a `StorageModeShared` `MTLBuffer` so both CPU cores (via 64-bit CAS) and the GPU
-/// (via read-only probe) access the exact same bytes with zero copy.
+/// (via lock-free read-only probe) access the exact same bytes with zero copy.
 pub struct SharedFpTable {
     pub buf: SharedBuffer,
     pub cap: u64,
@@ -88,7 +91,7 @@ impl SharedFpTable {
         self.buf.as_atomic_u64_slice(self.cap as usize)
     }
 
-    /// Inserts nonzero `fp` atomically; returns 0 = present, 1 = added, 2 = full.
+    /// Inserts nonzero `fp` atomically (single 64-bit CAS); returns 0 = present, 1 = added, 2 = full.
     #[inline(always)]
     pub fn insert(&self, fp: u64) -> u32 {
         let slots = self.slots();
@@ -116,7 +119,7 @@ impl SharedFpTable {
         2
     }
 
-    /// Batch insert with software prefetching (`PREFETCH_DIST` ahead) to saturate memory-level
+    /// Batch insert with ARM64 software prefetching (`PF = 24` ahead) to saturate memory-level
     /// parallelism across Apple Silicon cores.
     /// Calls `on_new(idx, fp)` for each newly inserted fingerprint; returns `true` if table overflowed.
     #[inline]
@@ -153,6 +156,65 @@ impl SharedFpTable {
         full
     }
 
+    /// Parallel rehash into a larger `SharedFpTable` at a BFS level barrier (used by auto-sizing
+    /// when `--slots` is omitted).
+    pub fn grow(&mut self, ctx: &MetalContext, new_cap: u64, workers: usize) -> Result<()> {
+        if new_cap <= self.cap {
+            return Ok(());
+        }
+        let next = Self::new(ctx, new_cap)?;
+        let old_slots = self.buf.as_slice::<u64>(self.cap as usize);
+        let n_old = old_slots.len();
+        let n_workers = workers.clamp(1, 16);
+        const CHUNK: usize = 65_536;
+        let n_chunks = n_old.div_ceil(CHUNK);
+        let cursor = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+
+        std::thread::scope(|sc| {
+            for _ in 0..n_workers.min(n_chunks.max(1)) {
+                let next_ref = &next;
+                let cursor_ref = &cursor;
+                let failed_ref = &failed;
+                sc.spawn(move || {
+                    let mut batch = Vec::with_capacity(4096);
+                    loop {
+                        let c = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                        if c >= n_chunks || failed_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let lo = c * CHUNK;
+                        let hi = (lo + CHUNK).min(n_old);
+                        batch.clear();
+                        for &fp in &old_slots[lo..hi] {
+                            if fp != 0 {
+                                batch.push(fp);
+                                if batch.len() == 4096 {
+                                    if next_ref.insert_batch_prefetched(&batch, |_, _| {}) {
+                                        failed_ref.store(true, Ordering::Relaxed);
+                                        return;
+                                    }
+                                    batch.clear();
+                                }
+                            }
+                        }
+                        if !batch.is_empty() && next_ref.insert_batch_prefetched(&batch, |_, _| {})
+                        {
+                            failed_ref.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        if failed.load(Ordering::Relaxed) {
+            bail!("checker error: table full (rehash to {new_cap} slots failed)");
+        }
+        *self = next;
+        Ok(())
+    }
+
     /// Membership check after concurrent inserts have quiesced.
     #[inline(always)]
     pub fn contains(&self, fp: u64) -> bool {
@@ -180,295 +242,6 @@ impl SharedFpTable {
     }
 }
 
-/// Design B: Radix-partitioned table (256 disjoint single-owner slices, ZERO atomics).
-/// High 8 bits of `fp` select partition `p in 0..256`; each partition is a contiguous slice
-/// of `cap_per_part` `u64` slots owned exclusively by whichever CPU thread processes partition `p`.
-pub struct PartitionedTable {
-    pub part_bits: u32,
-    pub num_parts: usize,
-    pub part_cap: u64,
-    pub parts: Vec<Vec<u64>>,
-}
-
-impl PartitionedTable {
-    pub fn new(total_slots: u64, part_bits: u32) -> Result<Self> {
-        if total_slots == 0 {
-            bail!("--slots must be at least 1");
-        }
-        let num_parts = 1usize << part_bits;
-        let part_cap = total_slots.div_ceil(num_parts as u64).max(1);
-        let _ = checked_buf_bytes(part_cap.saturating_mul(num_parts as u64), 1)?;
-        let mut parts = Vec::with_capacity(num_parts);
-        for _ in 0..num_parts {
-            parts.push(vec![0u64; part_cap as usize]);
-        }
-        Ok(Self {
-            part_bits,
-            num_parts,
-            part_cap,
-            parts,
-        })
-    }
-
-    /// Non-atomic insert into one exclusively-owned partition slice.
-    /// Returns 0 = present, 1 = added, 2 = full.
-    #[inline(always)]
-    pub fn insert_part(slice: &mut [u64], fp: u64) -> u32 {
-        let cap = slice.len() as u64;
-        let probes = cap.min(MAX_PROBE as u64) as u32;
-        // Use lower bits mixed with middle bits since top 8 bits are identical inside a partition!
-        let h = fp.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let mut i = (((h >> 32) as u128 * (cap as u128)) >> 32) as u64;
-        for _ in 0..probes {
-            let cur = unsafe { *slice.get_unchecked(i as usize) };
-            if cur == fp {
-                return 0;
-            }
-            if cur == 0 {
-                unsafe { *slice.get_unchecked_mut(i as usize) = fp };
-                return 1;
-            }
-            i += 1;
-            if i == cap {
-                i = 0;
-            }
-        }
-        2
-    }
-
-    #[inline]
-    pub fn insert_part_batch_prefetched(
-        slice: &mut [u64],
-        fps: &[u64],
-        mut on_new: impl FnMut(usize, u64),
-    ) -> bool {
-        const PF: usize = 24;
-        let cap = slice.len() as u64;
-        let base_ptr = slice.as_ptr();
-        let n = fps.len();
-        let pre = n.min(PF);
-        for &fp in &fps[..pre] {
-            let h = fp.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            let idx = (((h >> 32) as u128 * (cap as u128)) >> 32) as usize;
-            prefetch_read(unsafe { base_ptr.add(idx) });
-        }
-        let mut full = false;
-        for j in 0..n {
-            if j + PF < n {
-                let pf_fp = unsafe { *fps.get_unchecked(j + PF) };
-                let h = pf_fp.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                let pf_idx = (((h >> 32) as u128 * (cap as u128)) >> 32) as usize;
-                prefetch_read(unsafe { base_ptr.add(pf_idx) });
-            }
-            let fp = unsafe { *fps.get_unchecked(j) };
-            match Self::insert_part(slice, fp) {
-                0 => {}
-                1 => on_new(j, fp),
-                _ => {
-                    full = true;
-                    break;
-                }
-            }
-        }
-        full
-    }
-
-    pub fn contains(&self, fp: u64) -> bool {
-        if fp == 0 {
-            return false;
-        }
-        let p = (fp >> (64 - self.part_bits)) as usize;
-        let slice = &self.parts[p];
-        let cap = slice.len() as u64;
-        let probes = cap.min(MAX_PROBE as u64) as u32;
-        let h = fp.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let mut i = (((h >> 32) as u128 * (cap as u128)) >> 32) as u64;
-        for _ in 0..probes {
-            let cur = slice[i as usize];
-            if cur == fp {
-                return true;
-            }
-            if cur == 0 {
-                return false;
-            }
-            i += 1;
-            if i == cap {
-                i = 0;
-            }
-        }
-        false
-    }
-}
-
-/// Design C: Log-structured sorted runs (LSM-tree style) for delayed duplicate detection.
-/// Zero atomics; streaming sequential merges.
-pub struct SortedRunsSet {
-    pub cap: u64,
-    pub total: u64,
-    /// Sorted, strictly increasing, disjoint-or-merged runs of 64-bit fingerprints.
-    pub runs: Vec<Vec<u64>>,
-}
-
-impl SortedRunsSet {
-    pub fn new(cap: u64) -> Result<Self> {
-        if cap == 0 {
-            bail!("--slots must be at least 1");
-        }
-        let _ = checked_buf_bytes(cap, 1)?;
-        Ok(Self {
-            cap,
-            total: 0,
-            runs: Vec::new(),
-        })
-    }
-
-    /// Given a sorted (ascending) slice of unique candidate `(fp, orig_idx)` pairs,
-    /// filters out any `fp` already present in `self.runs` via galloping / two-pointer scan,
-    /// inserts the surviving new fingerprints as a sorted run, and compacts binary-counter runs.
-    /// Returns `Err` if total distinct would exceed `self.cap`.
-    pub fn filter_and_insert_sorted(
-        &mut self,
-        sorted_unique_fps: &[u64],
-        sorted_orig_idx: &[u32],
-        threads: usize,
-    ) -> Result<Vec<(u64, u32)>> {
-        if sorted_unique_fps.is_empty() {
-            return Ok(Vec::new());
-        }
-        let n = sorted_unique_fps.len();
-        // Mark surviving candidates (1 = not yet found in any run)
-        let mut alive = vec![1u8; n];
-
-        // Probe against each run (newest first, since duplicates concentrate in recent levels!)
-        for run in self.runs.iter().rev() {
-            if run.is_empty() {
-                continue;
-            }
-            if threads <= 1 || n < 65_536 {
-                mark_hits_in_run(sorted_unique_fps, &mut alive, run);
-            } else {
-                let chunk = n.div_ceil(threads).max(16_384);
-                std::thread::scope(|sc| {
-                    let mut fp_rest = sorted_unique_fps;
-                    let mut al_rest = alive.as_mut_slice();
-                    while !fp_rest.is_empty() {
-                        let take = chunk.min(fp_rest.len());
-                        let (fp_c, fp_tail) = fp_rest.split_at(take);
-                        let (al_c, al_tail) = al_rest.split_at_mut(take);
-                        fp_rest = fp_tail;
-                        al_rest = al_tail;
-                        sc.spawn(move || mark_hits_in_run(fp_c, al_c, run));
-                    }
-                });
-            }
-        }
-
-        let mut survivors_fp = Vec::new();
-        let mut survivors_pairs = Vec::new();
-        for i in 0..n {
-            if alive[i] != 0 {
-                survivors_fp.push(sorted_unique_fps[i]);
-                survivors_pairs.push((sorted_unique_fps[i], sorted_orig_idx[i]));
-            }
-        }
-
-        if self.total.saturating_add(survivors_fp.len() as u64) > self.cap {
-            bail!("checker error: table full");
-        }
-        self.total += survivors_fp.len() as u64;
-        if !survivors_fp.is_empty() {
-            self.runs.push(survivors_fp);
-            self.compact();
-        }
-        Ok(survivors_pairs)
-    }
-
-    fn compact(&mut self) {
-        // Binary-counter LSM compaction: merge top two runs whenever newer >= half older
-        while self.runs.len() >= 2 {
-            let len = self.runs.len();
-            if self.runs[len - 1].len() * 2 < self.runs[len - 2].len() {
-                break;
-            }
-            let b = self.runs.pop().unwrap();
-            let a = self.runs.pop().unwrap();
-            let merged = merge_sorted_unique(&a, &b);
-            self.runs.push(merged);
-        }
-    }
-
-    pub fn contains(&self, fp: u64) -> bool {
-        if fp == 0 {
-            return false;
-        }
-        for run in &self.runs {
-            if run.binary_search(&fp).is_ok() {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-/// Two-pointer / galloping lookup of sorted queries against a sorted run.
-fn mark_hits_in_run(queries: &[u64], alive: &mut [u8], run: &[u64]) {
-    if queries.is_empty() || run.is_empty() {
-        return;
-    }
-    let q_first = queries[0];
-    let q_last = queries[queries.len() - 1];
-    if q_last < run[0] || q_first > run[run.len() - 1] {
-        return;
-    }
-    // Narrow initial run position by binary search
-    let mut r_idx = run.partition_point(|&x| x < q_first);
-    let r_len = run.len();
-    for i in 0..queries.len() {
-        if alive[i] == 0 {
-            continue;
-        }
-        let q = queries[i];
-        if r_idx >= r_len {
-            break;
-        }
-        if run[r_idx] < q {
-            // Gallop forward
-            let mut step = 1usize;
-            while r_idx + step < r_len && run[r_idx + step] < q {
-                r_idx += step;
-                step <<= 1;
-            }
-            let hi = (r_idx + step + 1).min(r_len);
-            r_idx += run[r_idx..hi].partition_point(|&x| x < q);
-        }
-        if r_idx < r_len && run[r_idx] == q {
-            alive[i] = 0;
-            r_idx += 1;
-        }
-    }
-}
-
-fn merge_sorted_unique(a: &[u64], b: &[u64]) -> Vec<u64> {
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        if a[i] < b[j] {
-            out.push(a[i]);
-            i += 1;
-        } else if b[j] < a[i] {
-            out.push(b[j]);
-            j += 1;
-        } else {
-            out.push(a[i]);
-            i += 1;
-            j += 1;
-        }
-    }
-    out.extend_from_slice(&a[i..]);
-    out.extend_from_slice(&b[j..]);
-    out
-}
-
 pub fn parse_hex_u64(tok: &str) -> Result<u64> {
     let s = tok
         .strip_prefix("0x")
@@ -477,8 +250,12 @@ pub fn parse_hex_u64(tok: &str) -> Result<u64> {
     u64::from_str_radix(s, 16).wrap_err_with(|| format!("invalid hex u64 {tok:?}"))
 }
 
-/// Runs `metal-set --capacity N --keys FILE --rounds R` against the backend's unified-memory
-/// `SharedFpTable` (with exact concurrent 64-bit CAS and batch prefetching).
+/// Runs `metal-set --capacity N --keys FILE --rounds R` through the backend's actual two-stage
+/// deduplication pipeline:
+/// 1. Metal GPU read-only filter (`util_set_ro_filter_kernel` / `RO_FILTER_MSL`) drops keys
+///    already present in `SharedFpTable` from prior batches.
+/// 2. Surviving keys are submitted `R` times concurrently across CPU worker threads into
+///    `SharedFpTable::insert` (64-bit CAS).
 pub fn run_metal_set(
     ctx: &MetalContext,
     capacity: u64,
@@ -545,9 +322,14 @@ pub fn run_metal_set(
             .ok_or_else(|| color_eyre::eyre::eyre!("capacity {capacity} overflows"))?
     };
 
+    let util = ctx.compile_utility_pipelines()?;
     let table = SharedFpTable::new(ctx, slots)?;
     let workers = threads.max(1);
     let r_usize = rounds as usize;
+
+    let max_batch = batches.iter().map(Vec::len).max().unwrap_or(0).max(64);
+    let mut batch_keys_buf = ctx.alloc_shared(max_batch * 8)?;
+    let keep_flags_buf = ctx.alloc_shared(max_batch)?;
 
     let mut new_counts: HashMap<u64, u64> = HashMap::new();
     let mut all_keys: BTreeSet<u64> = BTreeSet::new();
@@ -559,7 +341,39 @@ pub fn run_metal_set(
         for &k in batch {
             all_keys.insert(k);
         }
-        let total = batch
+        if batch.is_empty() {
+            continue;
+        }
+
+        // Stage 1: Metal GPU read-only visited-table filter (exact same `ro_table_contains` used in BFS)
+        batch_keys_buf
+            .as_mut_slice::<u64>(batch.len())
+            .copy_from_slice(batch);
+        let filter_params = SetFilterParams {
+            count: batch.len() as u64,
+            table_cap: table.cap,
+        };
+        let _ = ctx.dispatch_1d_sync(
+            util.set_ro_filter_pipe.as_ref(),
+            batch.len(),
+            256,
+            |enc| unsafe {
+                bind_buffer(enc, &batch_keys_buf, 0, 0);
+                bind_buffer(enc, &keep_flags_buf, 0, 1);
+                bind_buffer(enc, &table.buf, 0, 2);
+                bind_bytes(enc, &filter_params, 3);
+            },
+        )?;
+
+        let keep = keep_flags_buf.as_slice::<u8>(batch.len());
+        let survivors: Vec<u64> = batch
+            .iter()
+            .zip(keep.iter())
+            .filter_map(|(&k, &f)| (f != 0).then_some(k))
+            .collect();
+
+        // Stage 2: Multi-threaded CPU 64-bit CAS on survivors (R rounds per surviving key)
+        let total = survivors
             .len()
             .checked_mul(r_usize)
             .ok_or_else(|| color_eyre::eyre::eyre!("batch submissions overflow"))?;
@@ -573,6 +387,7 @@ pub fn run_metal_set(
                 .map(|tid| {
                     let full_ref = &full;
                     let table_ref = &table;
+                    let surv_ref = &survivors;
                     sc.spawn(move || {
                         let mut mine = Vec::new();
                         let mut i = tid;
@@ -580,7 +395,7 @@ pub fn run_metal_set(
                             if full_ref.load(Ordering::Relaxed) {
                                 break;
                             }
-                            let key = batch[i / r_usize];
+                            let key = surv_ref[i / r_usize];
                             match table_ref.insert(key) {
                                 0 => {}
                                 1 => mine.push(key),

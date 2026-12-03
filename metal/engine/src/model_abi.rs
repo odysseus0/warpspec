@@ -148,7 +148,6 @@ unsafe impl Send for WarpspecModelV1 {}
 
 pub struct LoadedModel {
     pub name: String,
-    pub source_path: PathBuf,
     pub source_hash: String,
     pub source_text: String,
     pub dylib_build_s: f64,
@@ -226,12 +225,6 @@ impl LoadedModel {
         let mut code = 0u32;
         (self.abi().invariants_batch)(state.as_ptr(), 1, &mut code);
         code
-    }
-
-    #[inline]
-    pub fn invariants_first_failure(&self, states: &[u64], count: usize) -> u32 {
-        debug_assert!(states.len() >= count * self.w());
-        (self.abi().invariants_first_failure)(states.as_ptr(), count)
     }
 
     #[inline]
@@ -454,7 +447,6 @@ pub fn ensure_model_dylib(model: &str, model_file: Option<&Path>) -> Result<(Pat
 }
 
 pub fn load_model(model: &str, model_file: Option<&Path>) -> Result<LoadedModel> {
-    let source_path = resolve_model_source(model, model_file)?;
     let (dylib_path, source_hash, source_text, dylib_build_s) =
         ensure_model_dylib(model, model_file)?;
 
@@ -474,7 +466,6 @@ pub fn load_model(model: &str, model_file: Option<&Path>) -> Result<LoadedModel>
 
     Ok(LoadedModel {
         name: model.to_string(),
-        source_path,
         source_hash,
         source_text,
         dylib_build_s,

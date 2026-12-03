@@ -45,15 +45,15 @@ enum Cmd {
         /// Optional explicit path to a generated Rust state machine file (for external front ends)
         #[arg(long)]
         model_file: Option<PathBuf>,
-        /// CPU worker threads
-        #[arg(long, default_value_t = 12)]
+        /// CPU worker threads (default 16: 12P + 4E with dynamic chunk stealing)
+        #[arg(long, default_value_t = 16)]
         threads: usize,
-        /// Visited-set slot capacity
-        #[arg(long, default_value_t = 1 << 27)]
-        slots: u64,
-        /// Frontier capacity, in states
-        #[arg(long, default_value_t = 1 << 28)]
-        frontier: u64,
+        /// Fixed visited-set slot capacity override (omit to auto-size & grow at level barriers)
+        #[arg(long)]
+        slots: Option<u64>,
+        /// Fixed frontier capacity override, in states (omit to auto-grow up to RAM budget)
+        #[arg(long)]
+        frontier: Option<u64>,
         /// Ablation: inline emit code at every action
         #[arg(long)]
         inline: bool,
@@ -75,11 +75,11 @@ enum Cmd {
         /// Print per-level profiler rows to stderr and emit os_signpost intervals
         #[arg(long)]
         profile: bool,
-        /// Execution strategy override (for prototypes, bake-off, and expert hints)
+        /// Execution strategy override (auto = CPU thin levels + Design A+ GPU-filter-CPU wide levels)
         #[arg(long, value_enum, default_value_t = Strategy::Auto)]
         strategy: Strategy,
-        /// Minimum BFS level width before offloading expand to GPU
-        #[arg(long, default_value_t = 2048)]
+        /// Minimum BFS level width before offloading expand+filter to GPU (measured crossover = 16384)
+        #[arg(long, default_value_t = 16_384)]
         gpu_min_width: usize,
         /// Frontier states per GPU expand chunk
         #[arg(long, default_value_t = 524_288)]
@@ -87,9 +87,6 @@ enum Cmd {
         /// Candidate buffer entries per double-buffer slot
         #[arg(long, default_value_t = 16_777_216)]
         cand_cap: usize,
-        /// In sort-merge strategy, use GPU 4-bit LSD radix sort instead of parallel CPU radix sort
-        #[arg(long)]
-        gpu_sort: bool,
     },
 
     /// Run the backend's deduplication set on batches of u64 keys
@@ -104,7 +101,7 @@ enum Cmd {
         #[arg(long, default_value_t = 1)]
         rounds: u32,
         /// CPU worker threads
-        #[arg(long, default_value_t = 12)]
+        #[arg(long, default_value_t = 16)]
         threads: usize,
     },
 
@@ -130,7 +127,7 @@ enum Cmd {
         #[arg(long = "model")]
         models: Vec<String>,
         /// Parallel compiler workers
-        #[arg(long, default_value_t = 12)]
+        #[arg(long, default_value_t = 16)]
         workers: usize,
     },
 
@@ -145,12 +142,9 @@ enum Cmd {
         /// Target frontier width for raw expand+fp benchmark
         #[arg(long, default_value_t = 1_048_576)]
         width: usize,
-        /// CPU threads for raw expand / sort comparison
+        /// CPU threads for raw expand comparison
         #[arg(long, default_value_t = 16)]
         threads: usize,
-        /// Benchmark custom GPU 4-bit LSD radix sort, parallel CPU sort, and CPU scan vs MLX
-        #[arg(long)]
-        sort_bench: bool,
     },
 }
 
@@ -239,9 +233,11 @@ fn run_metal_build(check: &str, models: &[String], workers: usize) -> Result<()>
         return Ok(());
     }
     let built = prebuild_models_parallel(models, workers)?;
-    // Pre-translate & cache Metal shaders (skip shader binary archive compilation under validation check
-    // so validation check compiles fresh shaders cleanly under MTL_SHADER_VALIDATION=1)
-    if check != "validation" {
+    // Pre-translate & cache Metal shaders for checks that exercise the GPU directly.
+    // Skip `validation` (so MTL_SHADER_VALIDATION=1 compiles fresh instrumented shaders) and
+    // `verdicts` / `corpus` / `holdout-corpus` (mostly tiny CPU-only models; any wide model
+    // compiles lazily and caches its binary archive on first wide level).
+    if matches!(check, "fingerprint" | "models" | "scale") {
         let ctx = MetalContext::new()?;
         for (_name, _path, hash, src) in &built {
             ctx.precompile_model_shader(src, hash)?;
@@ -279,12 +275,9 @@ fn main() -> Result<()> {
             model,
             width,
             threads,
-            sort_bench,
         } => {
             let ctx = MetalContext::new()?;
-            let out = if sort_bench {
-                bench::run_sort_scan_bench(&ctx, threads)?
-            } else if let Some(m) = model {
+            let out = if let Some(m) = model {
                 let loaded = load_model(&m, None)?;
                 bench::run_gpu_raw_expand_bench(&ctx, &loaded, width, threads)?
             } else {
@@ -310,7 +303,6 @@ fn main() -> Result<()> {
             gpu_min_width,
             chunk_states,
             cand_cap,
-            gpu_sort,
         } => {
             let ctx = MetalContext::new()?;
             let loaded = load_model(&model, model_file.as_deref())?;
@@ -327,7 +319,6 @@ fn main() -> Result<()> {
                 gpu_min_width,
                 chunk_states,
                 cand_cap,
-                gpu_sort,
             };
             let out = match bfs::run_bfs(&ctx, &loaded, &cfg) {
                 Ok(v) => v,

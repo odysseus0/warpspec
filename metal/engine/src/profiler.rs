@@ -6,7 +6,6 @@
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
 
 unsafe extern "C" {
     fn ws_signpost_id_gen() -> u64;
@@ -16,6 +15,7 @@ unsafe extern "C" {
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
 pub enum Phase {
     Level = 0,
     Expand = 1,
@@ -100,11 +100,6 @@ impl Profiler {
     pub fn new(enabled: bool) -> Self {
         enable_signposts(enabled);
         Self { enabled, rows: Vec::new() }
-    }
-
-    #[inline]
-    pub fn start_timer(&self) -> Instant {
-        Instant::now()
     }
 
     pub fn push(&mut self, row: LevelProfile) {

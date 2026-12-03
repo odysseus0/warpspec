@@ -13,7 +13,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
-use color_eyre::eyre::{Context, Result, bail, eyre};
+use color_eyre::eyre::{Result, bail, eyre};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString, NSURL};
@@ -26,7 +26,7 @@ use objc2_metal::{
 };
 
 use crate::model_abi::{cache_dir, sha256_hex};
-use crate::msl_trans::{MSL_TRANSLATOR_VERSION, translate_model_to_msl};
+use crate::msl_trans::translate_model_to_msl;
 use crate::profiler::{Phase, SignpostGuard};
 
 /// Threadgroup statistics emitted by GPU expand kernels (`struct TgStats` in MSL).
@@ -65,12 +65,9 @@ pub struct ExpandParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct PartParams {
-    pub base: u64,
+pub struct SetFilterParams {
     pub count: u64,
-    pub cand_cap: u64,
-    pub part_bits: u32,
-    pub _pad: u32,
+    pub table_cap: u64,
 }
 
 pub struct MetalContext {
@@ -79,6 +76,7 @@ pub struct MetalContext {
     pub device_name: String,
     pub has_unified_memory: bool,
     pub max_buffer_len: usize,
+    pub recommended_max_working_set: u64,
     pub validation_active: bool,
 }
 
@@ -92,6 +90,7 @@ impl MetalContext {
         let device_name = device.name().to_string();
         let has_unified_memory = device.hasUnifiedMemory();
         let max_buffer_len = device.maxBufferLength();
+        let recommended_max_working_set = device.recommendedMaxWorkingSetSize();
         let validation_active = std::env::var("MTL_SHADER_VALIDATION")
             .ok()
             .is_some_and(|v| v != "0" && !v.is_empty())
@@ -105,6 +104,7 @@ impl MetalContext {
             device_name,
             has_unified_memory,
             max_buffer_len,
+            recommended_max_working_set,
             validation_active,
         })
     }
@@ -127,11 +127,7 @@ impl MetalContext {
                     "Metal newBufferWithLength({alloc_bytes} bytes, StorageModeShared) failed (out of memory)"
                 )
             })?;
-        Ok(SharedBuffer {
-            buf,
-            len_bytes: bytes,
-            alloc_bytes,
-        })
+        Ok(SharedBuffer { buf, alloc_bytes })
     }
 
     pub fn compile_library_source(&self, msl_src: &str) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>> {
@@ -226,35 +222,29 @@ impl MetalContext {
         }
     }
 
-    /// Translate (with cache), compile, and create compute pipelines for a generated model.
+    /// Translate, compile, and create compute pipelines for a generated model.
+    /// Binary archive is keyed on the exact SHA-256 of the emitted MSL source + device name, so
+    /// any change to the model, translator, or `RO_FILTER_MSL` invalidates the cache automatically.
     /// Returns `(ModelPipelines, shader_build_s)`.
     pub fn compile_model_pipelines(
         &self,
         model_src: &str,
-        model_hash: &str,
+        _model_hash: &str,
     ) -> Result<(ModelPipelines, f64)> {
         let sg = SignpostGuard::begin(Phase::ShaderBuild, 0, model_src.len() as u64);
         let t0 = Instant::now();
 
-        let key = sha256_hex(&[
-            MSL_TRANSLATOR_VERSION.as_bytes(),
-            b"\0",
-            model_hash.as_bytes(),
-        ]);
+        let msl_src = translate_model_to_msl(model_src)?;
+        let key = sha256_hex(&[msl_src.as_bytes()]);
         let dir = cache_dir()?.join("shaders").join(&key[..32]);
         let msl_path = dir.join("model.metal");
-
-        let msl_src = if msl_path.is_file() {
-            fs::read_to_string(&msl_path)
-                .wrap_err_with(|| format!("reading cached MSL {}", msl_path.display()))?
-        } else {
-            let generated = translate_model_to_msl(model_src)?;
-            fs::create_dir_all(&dir)?;
+        if !msl_path.is_file() {
+            let _ = fs::create_dir_all(&dir);
             let tmp = dir.join(format!("model.{}.metal", std::process::id()));
-            fs::write(&tmp, &generated)?;
-            let _ = fs::rename(&tmp, &msl_path);
-            generated
-        };
+            if fs::write(&tmp, &msl_src).is_ok() {
+                let _ = fs::rename(&tmp, &msl_path);
+            }
+        }
 
         let dev_tag = sha256_hex(&[self.device_name.as_bytes(), b"\0msl31"]);
         let archive_path = dir.join(format!("arch-{}.binarchive", &dev_tag[..12]));
@@ -266,8 +256,6 @@ impl MetalContext {
             "metal_fp_kernel",
             "metal_expand_bench_kernel",
             "metal_expand_emit_kernel",
-            "metal_part_count_kernel",
-            "metal_part_scatter_kernel",
         ];
 
         // If archive was newly created, populate & serialize it so future runs skip GPU backend codegen
@@ -280,10 +268,6 @@ impl MetalContext {
             self.build_pipeline(lib.as_ref(), "metal_expand_bench_kernel", arch_ref)?;
         let expand_emit_pipe =
             self.build_pipeline(lib.as_ref(), "metal_expand_emit_kernel", arch_ref)?;
-        let part_count_pipe =
-            self.build_pipeline(lib.as_ref(), "metal_part_count_kernel", arch_ref)?;
-        let part_scatter_pipe =
-            self.build_pipeline(lib.as_ref(), "metal_part_scatter_kernel", arch_ref)?;
 
         let build_s = t0.elapsed().as_secs_f64();
         sg.finish(msl_src.len() as u64);
@@ -293,9 +277,6 @@ impl MetalContext {
                 fp_pipe,
                 expand_bench_pipe,
                 expand_emit_pipe,
-                part_count_pipe,
-                part_scatter_pipe,
-                msl_path,
             },
             build_s,
         ))
@@ -303,16 +284,12 @@ impl MetalContext {
 
     /// Pre-translate and pre-compile shader binary archive for `metal-build`.
     pub fn precompile_model_shader(&self, model_src: &str, model_hash: &str) -> Result<()> {
-        let key = sha256_hex(&[
-            MSL_TRANSLATOR_VERSION.as_bytes(),
-            b"\0",
-            model_hash.as_bytes(),
-        ]);
+        let msl_src = translate_model_to_msl(model_src)?;
+        let key = sha256_hex(&[msl_src.as_bytes()]);
         let dir = cache_dir()?.join("shaders").join(&key[..32]);
-        let msl_path = dir.join("model.metal");
         let dev_tag = sha256_hex(&[self.device_name.as_bytes(), b"\0msl31"]);
         let archive_path = dir.join(format!("arch-{}.binarchive", &dev_tag[..12]));
-        if msl_path.is_file() && archive_path.is_file() {
+        if archive_path.is_file() {
             return Ok(());
         }
         let _ = self.compile_model_pipelines(model_src, model_hash)?;
@@ -320,26 +297,44 @@ impl MetalContext {
     }
 
     pub fn compile_utility_pipelines(&self) -> Result<UtilityPipelines> {
-        let lib = self.compile_library_source(UTILITY_MSL)?;
-        let noop_pipe = self.build_pipeline(lib.as_ref(), "util_noop_kernel", None)?;
-        let rand_read_pipe = self.build_pipeline(lib.as_ref(), "util_rand_read_kernel", None)?;
-        let rand_write_pipe = self.build_pipeline(lib.as_ref(), "util_rand_write_kernel", None)?;
-        let radix_hist_pipe = self.build_pipeline(lib.as_ref(), "util_radix_hist_kernel", None)?;
-        let radix_scatter_pipe =
-            self.build_pipeline(lib.as_ref(), "util_radix_scatter_kernel", None)?;
-        let mlx_mb_sort_pipe = self.build_pipeline(lib.as_ref(), "mlx_mb_block_sort", None)?;
-        let mlx_mb_part_pipe =
-            self.build_pipeline(lib.as_ref(), "mlx_mb_block_partition", None)?;
-        let mlx_mb_merge_pipe = self.build_pipeline(lib.as_ref(), "mlx_mb_block_merge", None)?;
+        let msl_src = format!(
+            "#include <metal_stdlib>\nusing namespace metal;\n{RO_FILTER_MSL}\n{UTILITY_MSL}"
+        );
+        let key = sha256_hex(&[
+            b"util-v2\0",
+            self.device_name.as_bytes(),
+            b"\0",
+            msl_src.as_bytes(),
+        ]);
+        let archive_path = cache_dir()?
+            .join("shaders")
+            .join("util")
+            .join(format!("{}.binarchive", &key[..24]));
+        let archive_state = self.open_or_create_archive(&archive_path);
+        let lib = self.compile_library_source(&msl_src)?;
+        let arch_ref = archive_state.as_ref().map(|(a, _)| a.as_ref());
+        let fn_names = [
+            "util_noop_kernel",
+            "util_rand_read_kernel",
+            "util_rand_write_kernel",
+            "util_set_ro_filter_kernel",
+        ];
+        if let Some((ref arch, false)) = archive_state {
+            self.save_archive(arch.as_ref(), lib.as_ref(), &fn_names, &archive_path);
+        }
+
+        let noop_pipe = self.build_pipeline(lib.as_ref(), "util_noop_kernel", arch_ref)?;
+        let rand_read_pipe =
+            self.build_pipeline(lib.as_ref(), "util_rand_read_kernel", arch_ref)?;
+        let rand_write_pipe =
+            self.build_pipeline(lib.as_ref(), "util_rand_write_kernel", arch_ref)?;
+        let set_ro_filter_pipe =
+            self.build_pipeline(lib.as_ref(), "util_set_ro_filter_kernel", arch_ref)?;
         Ok(UtilityPipelines {
             noop_pipe,
             rand_read_pipe,
             rand_write_pipe,
-            radix_hist_pipe,
-            radix_scatter_pipe,
-            mlx_mb_sort_pipe,
-            mlx_mb_part_pipe,
-            mlx_mb_merge_pipe,
+            set_ro_filter_pipe,
         })
     }
 
@@ -456,114 +451,10 @@ impl MetalContext {
         cb.commit();
         Ok(cb)
     }
-
-    /// Single-command-buffer GPU multi-block merge sort of `(uint64_t key, uint32_t idx)` pairs,
-    /// adopted from Apple MLX (`sort.h`, `bn256_tn4`).
-    /// Reads unsorted `keys_in[0..n]`, writes sorted keys + original indices into either
-    /// `(keys_a, vals_a)` (returns `false`) or `(keys_b, vals_b)` (returns `true`), plus GPU time in ms.
-    /// `part_buf` must hold at least `(n.div_ceil(1024) + 1) * 4` bytes.
-    #[allow(clippy::too_many_arguments)]
-    pub fn mlx_merge_sort_pairs(
-        &self,
-        util: &UtilityPipelines,
-        keys_in: &SharedBuffer,
-        keys_a: &SharedBuffer,
-        vals_a: &SharedBuffer,
-        keys_b: &SharedBuffer,
-        vals_b: &SharedBuffer,
-        part_buf: &SharedBuffer,
-        n: usize,
-    ) -> Result<(bool, f64)> {
-        if n == 0 {
-            return Ok((false, 0.0));
-        }
-        const BLOCK_ELEMS: usize = 1024;
-        const TG_SIZE: usize = 256;
-        let n_blocks = n.div_ceil(BLOCK_ELEMS).max(1);
-
-        let cb = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| eyre!("failed to create MTLCommandBuffer"))?;
-        let enc = cb
-            .computeCommandEncoder()
-            .ok_or_else(|| eyre!("failed to create MTLComputeCommandEncoder"))?;
-
-        let p0 = MlxMergeParams {
-            n: n as i32,
-            merge_tiles: 1,
-            n_blocks: n_blocks as i32,
-            _pad: 0,
-        };
-        enc.setComputePipelineState(util.mlx_mb_sort_pipe.as_ref());
-        unsafe {
-            bind_buffer(enc.as_ref(), keys_in, 0, 0);
-            bind_buffer(enc.as_ref(), keys_a, 0, 1);
-            bind_buffer(enc.as_ref(), vals_a, 0, 2);
-            bind_bytes(enc.as_ref(), &p0, 3);
-        }
-        enc.dispatchThreadgroups_threadsPerThreadgroup(
-            MTLSize { width: n_blocks, height: 1, depth: 1 },
-            MTLSize { width: TG_SIZE, height: 1, depth: 1 },
-        );
-
-        let mut ping = false; // false => current sorted runs are in (keys_a, vals_a)
-        let mut merge_tiles = 2usize;
-        let part_tg = (n_blocks + 1).min(1024).next_power_of_two().min(1024).max(32);
-        while (merge_tiles >> 1) < n_blocks {
-            let (cur_k, cur_v, nxt_k, nxt_v) = if !ping {
-                (keys_a, vals_a, keys_b, vals_b)
-            } else {
-                (keys_b, vals_b, keys_a, vals_a)
-            };
-            let pm = MlxMergeParams {
-                n: n as i32,
-                merge_tiles: merge_tiles as i32,
-                n_blocks: n_blocks as i32,
-                _pad: 0,
-            };
-
-            enc.setComputePipelineState(util.mlx_mb_part_pipe.as_ref());
-            unsafe {
-                bind_buffer(enc.as_ref(), part_buf, 0, 0);
-                bind_buffer(enc.as_ref(), cur_k, 0, 1);
-                bind_bytes(enc.as_ref(), &pm, 2);
-            }
-            enc.dispatchThreadgroups_threadsPerThreadgroup(
-                MTLSize { width: 1, height: 1, depth: 1 },
-                MTLSize { width: part_tg, height: 1, depth: 1 },
-            );
-
-            enc.setComputePipelineState(util.mlx_mb_merge_pipe.as_ref());
-            unsafe {
-                bind_buffer(enc.as_ref(), part_buf, 0, 0);
-                bind_buffer(enc.as_ref(), cur_k, 0, 1);
-                bind_buffer(enc.as_ref(), cur_v, 0, 2);
-                bind_buffer(enc.as_ref(), nxt_k, 0, 3);
-                bind_buffer(enc.as_ref(), nxt_v, 0, 4);
-                bind_bytes(enc.as_ref(), &pm, 5);
-            }
-            enc.dispatchThreadgroups_threadsPerThreadgroup(
-                MTLSize { width: n_blocks, height: 1, depth: 1 },
-                MTLSize { width: TG_SIZE, height: 1, depth: 1 },
-            );
-
-            ping = !ping;
-            merge_tiles <<= 1;
-        }
-
-        enc.endEncoding();
-        cb.commit();
-        cb.waitUntilCompleted();
-        Self::check_cmd_buf(cb.as_ref())?;
-        let gpu_ms = (cb.GPUEndTime() - cb.GPUStartTime()).max(0.0) * 1e3;
-        Ok((ping, gpu_ms))
-    }
 }
 
 pub struct SharedBuffer {
     pub buf: Retained<ProtocolObject<dyn MTLBuffer>>,
-    pub len_bytes: usize,
     pub alloc_bytes: usize,
 }
 
@@ -611,32 +502,19 @@ impl SharedBuffer {
             unsafe { std::slice::from_raw_parts(self.ptr() as *const AtomicU64, count) }
         }
     }
-
-    #[inline]
-    pub fn zero_bytes(&mut self, bytes: usize) {
-        let n = bytes.min(self.alloc_bytes);
-        unsafe { std::ptr::write_bytes(self.ptr() as *mut u8, 0, n) };
-    }
 }
 
 pub struct ModelPipelines {
     pub fp_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub expand_bench_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub expand_emit_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    pub part_count_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    pub part_scatter_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    pub msl_path: PathBuf,
 }
 
 pub struct UtilityPipelines {
     pub noop_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub rand_read_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub rand_write_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    pub radix_hist_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    pub radix_scatter_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    pub mlx_mb_sort_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    pub mlx_mb_part_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    pub mlx_mb_merge_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub set_ro_filter_pipe: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 }
 
 #[repr(C)]
@@ -645,24 +523,6 @@ pub struct RandRwParams {
     pub cap: u64,
     pub ops_per_thread: u32,
     pub seed: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RadixPassParams {
-    pub n: u32,
-    pub shift: u32,
-    pub num_blocks: u32,
-    pub elems_per_block: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct MlxMergeParams {
-    pub n: i32,
-    pub merge_tiles: i32,
-    pub n_blocks: i32,
-    pub _pad: i32,
 }
 
 pub unsafe fn bind_bytes<T>(enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, val: &T, index: usize) {
@@ -679,10 +539,37 @@ pub unsafe fn bind_buffer(
     unsafe { enc.setBuffer_offset_atIndex(Some(buf.raw()), offset, index) };
 }
 
-const UTILITY_MSL: &str = r#"
-#include <metal_stdlib>
-using namespace metal;
+/// Single-source read-only visited-table probe shared by `metal_expand_emit_kernel`
+/// (`gen-metal-bfs`) and `util_set_ro_filter_kernel` (`metal-set`).
+pub const RO_FILTER_MSL: &str = r#"
+constant uint32_t MAX_PROBE_RO = 65536u;
 
+static inline uint64_t slot_of_u64(uint64_t fp, uint64_t cap) {
+    uint64_t hi = fp >> 32;
+    // Exact 128-bit product ((fp >> 32) * cap) >> 32 using 64-bit mulhi + lo
+    uint64_t lo = hi * cap;
+    uint64_t mh = mulhi(hi, cap);
+    return (mh << 32) | (lo >> 32);
+}
+
+/// Read-only probe against the shared visited hash table.
+/// Returns true ONLY if exact 64-bit key `fp` is observed in the table; returns false on empty slot
+/// or probe limit (any uncertainty survives to the exact CPU 64-bit CAS stage).
+static inline bool ro_table_contains(device const uint64_t* table, uint64_t cap, uint64_t fp) {
+    uint64_t i = slot_of_u64(fp, cap);
+    uint32_t probes = (cap < uint64_t(MAX_PROBE_RO)) ? uint32_t(cap) : MAX_PROBE_RO;
+    for (uint32_t p = 0; p < probes; p++) {
+        uint64_t cur = table[i];
+        if (cur == fp) return true;
+        if (cur == 0ULL) return false;
+        i++;
+        if (i == cap) i = 0ULL;
+    }
+    return false;
+}
+"#;
+
+const UTILITY_MSL: &str = r#"
 kernel void util_noop_kernel(
     device uint32_t* out [[buffer(0)]],
     uint tid [[thread_position_in_grid]]
@@ -703,13 +590,6 @@ static inline uint64_t splitmix(uint64_t x) {
     return x ^ (x >> 31);
 }
 
-static inline uint64_t fast_mod(uint64_t h, uint64_t cap) {
-    uint64_t hi = h >> 32;
-    uint64_t lo = hi * cap;
-    uint64_t mh = mulhi(hi, cap);
-    return (mh << 32) | (lo >> 32);
-}
-
 kernel void util_rand_read_kernel(
     device const uint64_t* buf [[buffer(0)]],
     device uint64_t* sink [[buffer(1)]],
@@ -719,7 +599,7 @@ kernel void util_rand_read_kernel(
     uint64_t h = splitmix(uint64_t(tid) ^ (uint64_t(p.seed) << 32));
     uint64_t acc = 0ULL;
     for (uint32_t i = 0; i < p.ops_per_thread; i++) {
-        uint64_t idx = fast_mod(h, p.cap);
+        uint64_t idx = slot_of_u64(h, p.cap);
         acc ^= buf[idx];
         h = splitmix(h ^ (acc & 1ULL));
     }
@@ -735,400 +615,26 @@ kernel void util_rand_write_kernel(
 ) {
     uint64_t h = splitmix(uint64_t(tid) ^ (uint64_t(p.seed) << 32));
     for (uint32_t i = 0; i < p.ops_per_thread; i++) {
-        uint64_t idx = fast_mod(h, p.cap);
+        uint64_t idx = slot_of_u64(h, p.cap);
         buf[idx] = h | 1ULL;
         h = splitmix(h);
     }
 }
 
-// ---------------------------------------------------------------------------
-// 4-bit (16-bin) strictly stable LSD Radix Sort kernels for (uint64_t key, uint32_t val) pairs
-// Each threadgroup of 256 threads processes `elems_per_block` consecutive elements in
-// lockstep rounds of 256, using simdgroup + threadgroup prefix sums for 100% stable,
-// atomic-free scattering.
-// ---------------------------------------------------------------------------
-struct RadixPassParams {
-    uint32_t n;
-    uint32_t shift;
-    uint32_t num_blocks;
-    uint32_t elems_per_block;
+struct SetFilterParams {
+    uint64_t count;
+    uint64_t table_cap;
 };
 
-kernel void util_radix_hist_kernel(
+kernel void util_set_ro_filter_kernel(
     device const uint64_t* keys [[buffer(0)]],
-    device uint32_t* block_hists [[buffer(1)]], // layout: [bin * num_blocks + block_id], 16 bins
-    constant RadixPassParams& p [[buffer(2)]],
-    uint lid [[thread_position_in_threadgroup]],
-    uint bid [[threadgroup_position_in_grid]],
-    uint tg_size [[threads_per_threadgroup]]
+    device uint8_t* keep [[buffer(1)]],
+    device const uint64_t* visited_table [[buffer(2)]],
+    constant SetFilterParams& p [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]
 ) {
-    threadgroup atomic_uint hist[16];
-    if (lid < 16u) {
-        atomic_store_explicit(&hist[lid], 0u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint32_t start = bid * p.elems_per_block;
-    uint32_t end = min(start + p.elems_per_block, p.n);
-    for (uint32_t i = start + lid; i < end; i += tg_size) {
-        uint32_t digit = uint32_t((keys[i] >> p.shift) & 0xFULL);
-        atomic_fetch_add_explicit(&hist[digit], 1u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (lid < 16u) {
-        block_hists[lid * p.num_blocks + bid] = atomic_load_explicit(&hist[lid], memory_order_relaxed);
-    }
-}
-
-kernel void util_radix_scatter_kernel(
-    device const uint64_t* keys_in [[buffer(0)]],
-    device const uint32_t* vals_in [[buffer(1)]],
-    device uint64_t* keys_out [[buffer(2)]],
-    device uint32_t* vals_out [[buffer(3)]],
-    device const uint32_t* block_offsets [[buffer(4)]], // exclusive prefix sum over [bin * num_blocks + bid]
-    constant RadixPassParams& p [[buffer(5)]],
-    uint lid [[thread_position_in_threadgroup]],
-    uint bid [[threadgroup_position_in_grid]],
-    uint simd_lane [[thread_index_in_simdgroup]],
-    uint simd_id [[simdgroup_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
-) {
-    // Assumes tg_size == 256 (8 simdgroups of 32)
-    threadgroup uint32_t bin_base[16];
-    threadgroup uint32_t sg_totals[8][16];
-    if (lid < 16u) {
-        bin_base[lid] = block_offsets[lid * p.num_blocks + bid];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint32_t start = bid * p.elems_per_block;
-    uint32_t end = min(start + p.elems_per_block, p.n);
-    uint32_t n_sg = (tg_size + 31u) / 32u;
-
-    for (uint32_t base = start; base < end; base += tg_size) {
-        uint32_t idx = base + lid;
-        bool valid = idx < end;
-        uint64_t k = valid ? keys_in[idx] : 0ULL;
-        uint32_t v = valid ? vals_in[idx] : 0u;
-        uint32_t digit = valid ? uint32_t((k >> p.shift) & 0xFULL) : 16u;
-
-        uint32_t my_in_sg_rank = 0u;
-        for (uint32_t b = 0u; b < 16u; b++) {
-            uint32_t m = (digit == b) ? 1u : 0u;
-            uint32_t excl = simd_prefix_exclusive_sum(m);
-            uint32_t tot = simd_sum(m);
-            if (digit == b) {
-                my_in_sg_rank = excl;
-            }
-            if (simd_lane == 0u) {
-                sg_totals[simd_id][b] = tot;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (valid) {
-            uint32_t prior_sg = 0u;
-            for (uint32_t s = 0u; s < simd_id; s++) {
-                prior_sg += sg_totals[s][digit];
-            }
-            uint32_t dst = bin_base[digit] + prior_sg + my_in_sg_rank;
-            keys_out[dst] = k;
-            vals_out[dst] = v;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (lid < 16u) {
-            uint32_t round_sum = 0u;
-            for (uint32_t s = 0u; s < n_sg; s++) {
-                round_sum += sg_totals[s][lid];
-            }
-            bin_base[lid] += round_sum;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Adopted from Apple MLX (MIT License, Copyright © 2023-2024 Apple Inc.,
-// mlx/backend/metal/kernels/sort.h, CUB-derived multi-block merge sort).
-// Instantiated for (uint64_t key, uint32_t idx) pairs with BLOCK_THREADS=256,
-// N_PER_THREAD=4 (N_PER_BLOCK=1024), matching MLX's sort_mbsort_uint64_uint32_bn256_tn4.
-// ---------------------------------------------------------------------------
-struct MlxMergeParams {
-    int n;
-    int merge_tiles;
-    int n_blocks;
-    int _pad;
-};
-
-constant constexpr short MLX_BT = 256;
-constant constexpr short MLX_NT = 4;
-constant constexpr short MLX_NB = MLX_BT * MLX_NT; // 1024
-
-static inline short mlx_tg_merge_partition(
-    const threadgroup uint64_t* As,
-    const threadgroup uint64_t* Bs,
-    short A_sz,
-    short B_sz,
-    short sort_md
-) {
-    short A_st = max(short(0), short(sort_md - B_sz));
-    short A_ed = min(sort_md, A_sz);
-    while (A_st < A_ed) {
-        short md = A_st + (A_ed - A_st) / 2;
-        uint64_t a = As[md];
-        uint64_t b = Bs[sort_md - 1 - md];
-        if (b < a) {
-            A_ed = md;
-        } else {
-            A_st = md + 1;
-        }
-    }
-    return A_ed;
-}
-
-static inline int mlx_dev_merge_partition(
-    const device uint64_t* As,
-    const device uint64_t* Bs,
-    int A_sz,
-    int B_sz,
-    int sort_md
-) {
-    int A_st = max(0, sort_md - B_sz);
-    int A_ed = min(sort_md, A_sz);
-    while (A_st < A_ed) {
-        int md = A_st + (A_ed - A_st) / 2;
-        uint64_t a = As[md];
-        uint64_t b = Bs[sort_md - 1 - md];
-        if (b < a) {
-            A_ed = md;
-        } else {
-            A_st = md + 1;
-        }
-    }
-    return A_ed;
-}
-
-static inline void mlx_tg_merge_step(
-    const threadgroup uint64_t* As,
-    const threadgroup uint64_t* Bs,
-    const threadgroup uint32_t* As_idx,
-    const threadgroup uint32_t* Bs_idx,
-    short A_sz,
-    short B_sz,
-    thread uint64_t (&vals)[MLX_NT],
-    thread uint32_t (&idxs)[MLX_NT]
-) {
-    short a_idx = 0;
-    short b_idx = 0;
-    #pragma clang loop unroll(full)
-    for (int i = 0; i < MLX_NT; ++i) {
-        uint64_t a = (a_idx < A_sz) ? As[a_idx] : ~0ULL;
-        uint64_t b = (b_idx < B_sz) ? Bs[b_idx] : ~0ULL;
-        bool pred = (b_idx < B_sz) && (a_idx >= A_sz || (b < a));
-        vals[i] = pred ? b : a;
-        idxs[i] = pred ? Bs_idx[b_idx] : As_idx[a_idx];
-        b_idx += short(pred);
-        a_idx += short(!pred);
-    }
-}
-
-[[kernel, max_total_threads_per_threadgroup(256)]]
-void mlx_mb_block_sort(
-    const device uint64_t* inp [[buffer(0)]],
-    device uint64_t* out_vals [[buffer(1)]],
-    device uint32_t* out_idxs [[buffer(2)]],
-    constant MlxMergeParams& p [[buffer(3)]],
-    uint tid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]]
-) {
-    threadgroup uint64_t tgp_vals[MLX_NB];
-    threadgroup uint32_t tgp_idxs[MLX_NB];
-    int base_idx = int(tid) * int(MLX_NB);
-
-    for (short i = short(lid); i < MLX_NB; i += MLX_BT) {
-        int idx = base_idx + int(i);
-        tgp_vals[i] = (idx < p.n) ? inp[idx] : ~0ULL;
-        tgp_idxs[i] = uint32_t(idx);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    int t_off = int(lid) * int(MLX_NT);
-    uint64_t thread_vals[MLX_NT];
-    uint32_t thread_idxs[MLX_NT];
-    #pragma clang loop unroll(full)
-    for (int i = 0; i < MLX_NT; ++i) {
-        thread_vals[i] = tgp_vals[t_off + i];
-        thread_idxs[i] = tgp_idxs[t_off + i];
-    }
-
-    // Odd-even thread sort (N_PER_THREAD = 4)
-    #pragma clang loop unroll(full)
-    for (short i = 0; i < MLX_NT; ++i) {
-        #pragma clang loop unroll(full)
-        for (short j = i & 1; j < MLX_NT - 1; j += 2) {
-            if (thread_vals[j + 1] < thread_vals[j]) {
-                uint64_t tv = thread_vals[j + 1]; thread_vals[j + 1] = thread_vals[j]; thread_vals[j] = tv;
-                uint32_t ti = thread_idxs[j + 1]; thread_idxs[j + 1] = thread_idxs[j]; thread_idxs[j] = ti;
-            }
-        }
-    }
-
-    for (int merge_threads = 2; merge_threads <= MLX_BT; merge_threads *= 2) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma clang loop unroll(full)
-        for (int i = 0; i < MLX_NT; ++i) {
-            tgp_vals[t_off + i] = thread_vals[i];
-            tgp_idxs[t_off + i] = thread_idxs[i];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        int merge_group = int(lid) / merge_threads;
-        int merge_lane = int(lid) % merge_threads;
-        int sort_sz = int(MLX_NT) * merge_threads;
-        int sort_st = sort_sz * merge_group;
-        int A_st = sort_st;
-        int B_st = sort_st + sort_sz / 2;
-        short A_sz = short(sort_sz / 2);
-        short B_sz = short(sort_sz / 2);
-        short sort_md = short(int(MLX_NT) * merge_lane);
-        short part = mlx_tg_merge_partition(tgp_vals + A_st, tgp_vals + B_st, A_sz, B_sz, sort_md);
-        mlx_tg_merge_step(
-            tgp_vals + A_st + part,
-            tgp_vals + B_st + (sort_md - part),
-            tgp_idxs + A_st + part,
-            tgp_idxs + B_st + (sort_md - part),
-            short(A_sz - part),
-            short(B_sz - (sort_md - part)),
-            thread_vals,
-            thread_idxs
-        );
-    }
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    #pragma clang loop unroll(full)
-    for (int i = 0; i < MLX_NT; ++i) {
-        tgp_vals[t_off + i] = thread_vals[i];
-        tgp_idxs[t_off + i] = thread_idxs[i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (int i = int(lid); i < int(MLX_NB); i += int(MLX_BT)) {
-        int idx = base_idx + i;
-        if (idx < p.n) {
-            out_vals[idx] = tgp_vals[i];
-            out_idxs[idx] = tgp_idxs[i];
-        }
-    }
-}
-
-kernel void mlx_mb_block_partition(
-    device uint32_t* block_partitions [[buffer(0)]],
-    const device uint64_t* dev_vals [[buffer(1)]],
-    constant MlxMergeParams& p [[buffer(2)]],
-    uint lid [[thread_position_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
-) {
-    for (int i = int(lid); i <= p.n_blocks; i += int(tg_size)) {
-        int merge_group = i / p.merge_tiles;
-        int merge_lane = i % p.merge_tiles;
-        int sort_sz = int(MLX_NB) * p.merge_tiles;
-        int sort_st = sort_sz * merge_group;
-        int A_st = min(p.n, sort_st);
-        int A_ed = min(p.n, sort_st + sort_sz / 2);
-        int B_st = A_ed;
-        int B_ed = min(p.n, B_st + sort_sz / 2);
-        int partition_at = min(B_ed - A_st, int(MLX_NB) * merge_lane);
-        int part = mlx_dev_merge_partition(dev_vals + A_st, dev_vals + B_st, A_ed - A_st, B_ed - B_st, partition_at);
-        block_partitions[i] = uint32_t(A_st + part);
-    }
-}
-
-[[kernel, max_total_threads_per_threadgroup(256)]]
-void mlx_mb_block_merge(
-    const device uint32_t* block_partitions [[buffer(0)]],
-    const device uint64_t* dev_vals_in [[buffer(1)]],
-    const device uint32_t* dev_idxs_in [[buffer(2)]],
-    device uint64_t* dev_vals_out [[buffer(3)]],
-    device uint32_t* dev_idxs_out [[buffer(4)]],
-    constant MlxMergeParams& p [[buffer(5)]],
-    uint tid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]]
-) {
-    int block_idx = int(tid);
-    int merge_group = block_idx / p.merge_tiles;
-    int sort_sz = int(MLX_NB) * p.merge_tiles;
-    int sort_st = sort_sz * merge_group;
-    int sort_md = int(MLX_NB) * block_idx - sort_st;
-
-    int A_st = int(block_partitions[block_idx]);
-    int A_ed = int(block_partitions[block_idx + 1]);
-    int B_st = min(p.n, 2 * sort_st + sort_sz / 2 + sort_md - A_st);
-    int B_ed = min(p.n, 2 * sort_st + sort_sz / 2 + sort_md + int(MLX_NB) - A_ed);
-
-    if ((block_idx % p.merge_tiles) == p.merge_tiles - 1) {
-        A_ed = min(p.n, sort_st + sort_sz / 2);
-        B_ed = min(p.n, sort_st + sort_sz);
-    }
-
-    int A_sz = A_ed - A_st;
-    int B_sz = B_ed - B_st;
-
-    uint64_t thread_vals[MLX_NT];
-    uint32_t thread_idxs[MLX_NT];
-    #pragma clang loop unroll(full)
-    for (int i = 0; i < MLX_NT; ++i) {
-        int idx = int(MLX_BT) * i + int(lid);
-        if (idx < (A_sz + B_sz)) {
-            thread_vals[i] = (idx < A_sz) ? dev_vals_in[A_st + idx] : dev_vals_in[B_st + idx - A_sz];
-            thread_idxs[i] = (idx < A_sz) ? dev_idxs_in[A_st + idx] : dev_idxs_in[B_st + idx - A_sz];
-        } else {
-            thread_vals[i] = ~0ULL;
-            thread_idxs[i] = 0u;
-        }
-    }
-
-    threadgroup uint64_t tgp_vals[MLX_NB];
-    threadgroup uint32_t tgp_idxs[MLX_NB];
-    #pragma clang loop unroll(full)
-    for (int i = 0; i < MLX_NT; ++i) {
-        int idx = int(MLX_BT) * i + int(lid);
-        tgp_vals[idx] = thread_vals[i];
-        tgp_idxs[idx] = thread_idxs[i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    short sort_md_local = short(min(A_sz + B_sz, int(MLX_NT) * int(lid)));
-    short A_st_local = mlx_tg_merge_partition(tgp_vals, tgp_vals + A_sz, short(A_sz), short(B_sz), sort_md_local);
-    short B_st_local = short(sort_md_local - A_st_local);
-    mlx_tg_merge_step(
-        tgp_vals + A_st_local,
-        tgp_vals + A_sz + B_st_local,
-        tgp_idxs + A_st_local,
-        tgp_idxs + A_sz + B_st_local,
-        short(A_sz - A_st_local),
-        short(B_sz - B_st_local),
-        thread_vals,
-        thread_idxs
-    );
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    int t_off = int(lid) * int(MLX_NT);
-    #pragma clang loop unroll(full)
-    for (int i = 0; i < MLX_NT; ++i) {
-        tgp_vals[t_off + i] = thread_vals[i];
-        tgp_idxs[t_off + i] = thread_idxs[i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    int base_idx = block_idx * int(MLX_NB);
-    for (int i = int(lid); i < int(MLX_NB); i += int(MLX_BT)) {
-        int idx = base_idx + i;
-        if (idx < p.n) {
-            dev_vals_out[idx] = tgp_vals[i];
-            dev_idxs_out[idx] = tgp_idxs[i];
-        }
-    }
+    uint64_t idx = uint64_t(tid);
+    if (idx >= p.count) return;
+    keep[idx] = ro_table_contains(visited_table, p.table_cap, keys[idx]) ? 0u : 1u;
 }
 "#;

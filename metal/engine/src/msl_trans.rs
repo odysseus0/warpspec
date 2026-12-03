@@ -17,7 +17,7 @@ use syn::{
     Type, UnOp,
 };
 
-pub const MSL_TRANSLATOR_VERSION: &str = "msl-trans-v1.3";
+pub const MSL_TRANSLATOR_VERSION: &str = "msl-trans-v1.4";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TyKind {
@@ -1055,7 +1055,6 @@ pub fn translate_model_to_msl(rust_src: &str) -> Result<String> {
     // Strip `pub mod trace` (and any preceding attributes/doc-comments attached to it) so syn parses
     // only the state machine core fast.
     let core_src = if let Some(pos) = rust_src.find("pub mod trace") {
-        let mut cut = pos;
         let prefix = &rust_src[..pos];
         let lines: Vec<&str> = prefix.lines().collect();
         let mut keep = lines.len();
@@ -1067,7 +1066,7 @@ pub fn translate_model_to_msl(rust_src: &str) -> Result<String> {
                 break;
             }
         }
-        cut = lines[..keep].iter().map(|l| l.len() + 1).sum::<usize>().min(pos);
+        let cut = lines[..keep].iter().map(|l| l.len() + 1).sum::<usize>().min(pos);
         &rust_src[..cut]
     } else {
         rust_src
@@ -1392,6 +1391,7 @@ fn generate_model_kernels(has_family: bool) -> String {
 "#
     };
 
+    let ro_filter_msl = crate::metal_rt::RO_FILTER_MSL;
     format!(
         r#"
 constant uint32_t ERR_INVARIANT = 1u;
@@ -1400,31 +1400,7 @@ constant uint32_t ERR_ENCODING = 4u;
 constant uint32_t ERR_TABLE_FULL = 8u;
 constant uint32_t ERR_DEADLOCK = 16u;
 constant uint32_t ERR_CAND_FULL = 64u;
-constant uint32_t MAX_PROBE_RO = 65536u;
-
-static inline uint64_t slot_of_u64(uint64_t fp, uint64_t cap) {{
-    uint64_t hi = fp >> 32;
-    // Exact 128-bit product ((fp >> 32) * cap) >> 32 using 64-bit mulhi + lo
-    uint64_t lo = hi * cap;
-    uint64_t mh = mulhi(hi, cap);
-    return (mh << 32) | (lo >> 32);
-}}
-
-/// Read-only probe against the shared visited hash table.
-/// Returns true ONLY if exact 64-bit key `fp` is observed in the table; returns false on empty slot
-/// or probe limit (any uncertainty survives to the exact CPU stage).
-static inline bool ro_table_contains(device const uint64_t* table, uint64_t cap, uint64_t fp) {{
-    uint64_t i = slot_of_u64(fp, cap);
-    uint32_t probes = (cap < uint64_t(MAX_PROBE_RO)) ? uint32_t(cap) : MAX_PROBE_RO;
-    for (uint32_t p = 0; p < probes; p++) {{
-        uint64_t cur = table[i];
-        if (cur == fp) return true;
-        if (cur == 0ULL) return false;
-        i++;
-        if (i == cap) i = 0ULL;
-    }}
-    return false;
-}}
+{ro_filter_msl}
 
 // ---------------------------------------------------------------------------
 // Kernel 1: Fingerprint batch (`metal-fp` acceptance check & GPU FP bench)
@@ -1633,132 +1609,6 @@ kernel void metal_expand_emit_kernel(
         tg_out[tgid].fp_xor = tg_df[0];
         tg_out[tgid].err_and_extra = uint64_t(tg_er[0]);
     }}
-}}
-
-// ---------------------------------------------------------------------------
-// Kernel 4: Design B — GPU Expand + Radix Partition Histogram & Scatter
-// Partitions candidates by top `part_bits` of `fp` (P = 1 << part_bits <= 256)
-// so each CPU thread owns a cache-sized partition table with ZERO atomics.
-// ---------------------------------------------------------------------------
-struct PartParams {{
-    uint64_t base;
-    uint64_t count;
-    uint64_t cand_cap;
-    uint32_t part_bits; // e.g. 8 -> 256 partitions
-    uint32_t _pad;
-}};
-
-kernel void metal_part_count_kernel(
-    device const uint64_t* frontier [[buffer(0)]],
-    device atomic_uint* part_counts [[buffer(1)]],
-    device TgStats* tg_out [[buffer(2)]],
-    constant PartParams& params [[buffer(3)]],
-    uint tid [[thread_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]],
-    uint tgid [[threadgroup_position_in_grid]],
-    uint simd_lane [[thread_index_in_simdgroup]],
-    uint simd_id [[simdgroup_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
-) {{
-    uint num_parts = 1u << params.part_bits;
-    uint shift = 64u - params.part_bits;
-    threadgroup atomic_uint local_hist[256];
-    for (uint i = lid; i < num_parts; i += tg_size) {{
-        atomic_store_explicit(&local_hist[i], 0u, memory_order_relaxed);
-    }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint64_t local_gen_all = 0ULL;
-    uint64_t local_gen_in = 0ULL;
-    uint32_t local_err = 0u;
-
-    uint64_t idx = uint64_t(tid);
-    if (idx < params.count) {{
-        State s = ws_load_state(frontier, params.base + idx);
-        Mask m = enabled(s);
-        uint32_t n_gen = 0u;
-        for (uint32_t w = 0; w < MASK_WORDS; w++) {{
-            uint64_t b = m.w[w];
-            while (b != 0ULL) {{
-                uint32_t k = w * 64u + uint32_t(ctz(b));
-                b &= (b - 1ULL);
-                #define EMIT_SITE(fp, t, j) \
-                    uint32_t bucket = uint32_t((fp) >> shift); \
-                    atomic_fetch_add_explicit(&local_hist[bucket], 1u, memory_order_relaxed);
-                {slot_expand_body}
-                #undef EMIT_SITE
-            }}
-        }}
-        if (n_gen == 0u && CHECK_DEADLOCK) {{
-            local_err |= ERR_DEADLOCK;
-        }}
-    }}
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = lid; i < num_parts; i += tg_size) {{
-        uint c = atomic_load_explicit(&local_hist[i], memory_order_relaxed);
-        if (c > 0u) {{
-            atomic_fetch_add_explicit(&part_counts[i], c, memory_order_relaxed);
-        }}
-    }}
-
-    threadgroup uint64_t tg_ga[256];
-    threadgroup uint64_t tg_gi[256];
-    threadgroup uint32_t tg_er[256];
-    tg_ga[lid] = local_gen_all;
-    tg_gi[lid] = local_gen_in;
-    tg_er[lid] = local_err;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = tg_size >> 1; s > 0u; s >>= 1) {{
-        if (lid < s) {{
-            tg_ga[lid] += tg_ga[lid + s];
-            tg_gi[lid] += tg_gi[lid + s];
-            tg_er[lid] |= tg_er[lid + s];
-        }}
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }}
-    if (lid == 0u) {{
-        tg_out[tgid].gen_all = tg_ga[0];
-        tg_out[tgid].gen_in = tg_gi[0];
-        tg_out[tgid].fp_xor = 0ULL;
-        tg_out[tgid].err_and_extra = uint64_t(tg_er[0]);
-    }}
-}}
-
-kernel void metal_part_scatter_kernel(
-    device const uint64_t* frontier [[buffer(0)]],
-    device uint64_t* cand_fps [[buffer(1)]],
-    device uint64_t* cand_states [[buffer(2)]],
-    device atomic_uint* part_cursors [[buffer(3)]],
-    constant PartParams& params [[buffer(4)]],
-    uint tid [[thread_position_in_grid]]
-) {{
-    uint shift = 64u - params.part_bits;
-    uint64_t idx = uint64_t(tid);
-    if (idx >= params.count) return;
-    State s = ws_load_state(frontier, params.base + idx);
-    Mask m = enabled(s);
-    uint32_t n_gen = 0u;
-    uint64_t local_gen_all = 0ULL;
-    uint64_t local_gen_in = 0ULL;
-    uint32_t local_err = 0u;
-    for (uint32_t w = 0; w < MASK_WORDS; w++) {{
-        uint64_t b = m.w[w];
-        while (b != 0ULL) {{
-            uint32_t k = w * 64u + uint32_t(ctz(b));
-            b &= (b - 1ULL);
-            #define EMIT_SITE(fp, t, j) \
-                uint32_t bucket = uint32_t((fp) >> shift); \
-                uint32_t pos = atomic_fetch_add_explicit(&part_cursors[bucket], 1u, memory_order_relaxed); \
-                if (uint64_t(pos) < params.cand_cap) {{ \
-                    cand_fps[pos] = (fp); \
-                    ws_store_state(cand_states, uint64_t(pos), (t)); \
-                }}
-            {slot_expand_body}
-            #undef EMIT_SITE
-        }}
-    }}
-    (void)n_gen; (void)local_gen_all; (void)local_gen_in; (void)local_err;
 }}
 "#
     )
